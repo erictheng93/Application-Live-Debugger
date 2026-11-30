@@ -215,6 +215,13 @@ def main():
         emit("STRESS", {"baseline_hz":stress_base["achieved_hz"],"achieved_hz":stress["achieved_hz"],
                         "post_detach_hz":recovery["achieved_hz"],"reclaimed_objects":clean})
         if not clean:
+            # Name what differs: a leftover object is a leak, a missing one means the agent itself went away.
+            after = bpf_objects()
+            emit("BPF_OBJECT_DIFF", {kind: {"extra": sorted(after[kind] - objects[kind]),
+                                            "missing": sorted(objects[kind] - after[kind])} for kind in objects})
+            for kind in objects:
+                print(subprocess.check_output(["bpftool", kind, "show"], text=True), flush=True)
+            print("agent exit status", live.agent.poll(), flush=True)
             raise RuntimeError("stress run retained kernel resources")
         limits = {"cpu_percent":5, "p95_ns":5, "p99_ns":10}
         thresholds = {key: len(increments[key]) == PAIRS and max(increments[key]) <= limit

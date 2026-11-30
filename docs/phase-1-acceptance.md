@@ -2,6 +2,18 @@
 
 本機環境是 Apple Silicon 與 OrbStack。功能驗收在 OrbStack 內以 QEMU 開機的 x86-64 Linux 6.6.142 核心執行。另以獨立的 OrbStack amd64 machine 通過 101 筆 fixture 輸出比對。先前版本的受限解析器在此環境回報 `resolver_unavailable`。其核心 BTF 為 ARM64，`ald-agent --check-kernel` 如預期回報 `unsupported_kernel`。
 
+## 必須完成才能收尾
+
+| # | 項目 | 你要做什麼 | 我驗收時看什麼 |
+| --- | --- | --- | --- |
+| 0 | agent 無聲結束 | 再次發生時，用新增的診斷訊息確認 agent 經由哪條路徑結束。若確認是 watchdog 在負載下誤殺，檢討 3 秒門檻或心跳的排程方式。 | 找到原因並有對應的回歸測試；或連續多次 CI 的 performance 測試都跑到門檻判定。 |
+
+**第 0 項仍待驗收。** 在 `c3030ee` 的 KVM count-only 對照實驗，第 3 組量測出現 `agent_failed: watchdog killed a stalled agent`。這確認 watchdog 走到送出 SIGKILL 的路徑。心跳由 Tokio 每 250 ms 排程，watchdog 的讀取逾時為 3 秒，但其他非中斷讀取錯誤也會輸出同一訊息。該次紀錄缺少讀取錯誤種類和最後一次心跳時間，尚無法判定是否為負載下誤殺。[performance 工作紀錄](https://github.com/erictheng93/Application-Live-Debugger/actions/runs/46390111862/job/141750153682)
+
+同一工作另啟 agent 執行正式 benchmark，五組配對均完成。壓測後物件集合在 5 秒內未回到基線（`reclaimed_objects: false`），流程在輸出 `PERFORMANCE_GATE` 前中止。前一次 CI 則在 `inspect` 回報 `agent_unavailable` 時中止，當時沒有退出診斷。[前一次 performance 工作紀錄](https://github.com/erictheng93/Application-Live-Debugger/actions/runs/46387363692/job/141740954402)
+
+同次 Linux `verify` 工作全數通過。agent 的 panic 測試檢查 stderr 包含診斷前綴且未洩漏 canary，端到端測試也通過。逐字比對錯誤碼的測試讀取的是 CLI 或 `ald-artifact` 的 stderr。[Linux 驗證工作紀錄](https://github.com/erictheng93/Application-Live-Debugger/actions/runs/46390111862/job/141750153152)
+
 ## 六項缺口複核
 
 | 項目 | 判定與修正 |
