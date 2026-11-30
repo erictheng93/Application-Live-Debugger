@@ -551,12 +551,12 @@ mod guest {
         // Binomial(3000, 0.01): mean 30, standard deviation 5.4.
         assert!((10..=55).contains(&seen), "{seen} sampled hits");
         println!("1% sampling captured {seen} of 3000 calls");
-        let seen = sampled_count(30, 20_000);
-        // Binomial(20000, 0.003): mean 60, standard deviation 7.7. The bounds are
-        // -4.5 and +5.1 standard deviations, below the 100-event budget, and exclude
-        // both 1% (mean 200, capped at 100) and 0.03% (mean 6).
-        assert!((25..=99).contains(&seen), "{seen} sampled hits");
-        println!("0.3% sampling captured {seen} of 20000 calls");
+        let seen = sampled_count(30, 10_000);
+        // Binomial(10000, 0.003): mean 30, standard deviation 5.5. Events are read only
+        // after the calls, so the count must stay within the 55-record ring (+4.5 standard
+        // deviations). The bounds exclude both 1% (mean 100) and 0.03% (mean 3).
+        assert!((10..=55).contains(&seen), "{seen} sampled hits");
+        println!("0.3% sampling captured {seen} of 10000 calls");
         // An unrelated non-root process mapping the same ELF inode.
         fs::set_permissions(".", fs::Permissions::from_mode(0o755)).unwrap();
         let (mut other, mut other_in, mut other_out) = spawn_target(Some(1000));

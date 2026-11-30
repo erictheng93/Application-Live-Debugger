@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import random
 import secrets
+import signal
 import struct
 import subprocess
 import tempfile
@@ -93,18 +94,35 @@ def assert_confinement(proc):
         except FileNotFoundError:
             break
         if status["Seccomp"].strip() == "2" and status["NoNewPrivs"].strip() == "1":
-            assert status["Uid"].split() == ["65534"] * 4
-            assert status["Gid"].split() == ["65534"] * 4
-            assert not status["Groups"].split()
-            for cap in ("CapEff", "CapPrm", "CapInh", "CapAmb"):
-                assert int(status[cap], 16) == 0
-            assert status["Threads"].strip() == "1"
-            assert set(os.listdir(f"/proc/{proc.pid}/fd")) == {"0", "1", "2"}
-            limits = Path(f"/proc/{proc.pid}/limits").read_text()
-            assert "536870912" in limits
-            return
+            # Freeze the worker so it cannot exit between the checks below; a fast worker
+            # that already became a zombie has an empty fd table and is observed again.
+            os.kill(proc.pid, signal.SIGSTOP)
+            try:
+                frozen = Path(f"/proc/{proc.pid}/status").read_text()
+                for _ in range(1000):
+                    if "State:\tT" in frozen or "State:\tZ" in frozen:
+                        break
+                    time.sleep(0.001)
+                    frozen = Path(f"/proc/{proc.pid}/status").read_text()
+                if "State:\tT" not in frozen:
+                    return False
+                return observe_confined(proc, status)
+            finally:
+                os.kill(proc.pid, signal.SIGCONT)
         time.sleep(0.001)
-    raise AssertionError("did not observe active seccomp confinement")
+    return False
+
+
+def observe_confined(proc, status):
+    assert status["Uid"].split() == ["65534"] * 4
+    assert status["Gid"].split() == ["65534"] * 4
+    assert not status["Groups"].split()
+    for cap in ("CapEff", "CapPrm", "CapInh", "CapAmb"):
+        assert int(status[cap], 16) == 0
+    assert status["Threads"].strip() == "1"
+    assert set(os.listdir(f"/proc/{proc.pid}/fd")) == {"0", "1", "2"}
+    assert "536870912" in Path(f"/proc/{proc.pid}/limits").read_text()
+    return True
 
 
 def main():
@@ -150,12 +168,16 @@ def main():
             source.seek(0)
             cmd = ["./ald-agent", "--resolve-worker", json.dumps(query)]
             env = {"ALD_PARSER_PARENT_PID": str(os.getpid())}
-            with subprocess.Popen(cmd, stdin=source, pass_fds=(source.fileno(),), stdout=subprocess.PIPE,
-                                  stderr=subprocess.PIPE, env=env) as proc:
-                if cases == 1:
-                    assert_confinement(proc)
-                output, error = proc.communicate(timeout=8)
-                assert proc.returncode == 0, (cases, proc.returncode, error)
+            for attempt in range(50):
+                source.seek(0)
+                with subprocess.Popen(cmd, stdin=source, pass_fds=(source.fileno(),), stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE, env=env) as proc:
+                    observed = cases != 1 or assert_confinement(proc)
+                    output, error = proc.communicate(timeout=8)
+                if observed:
+                    break
+            assert observed, "did not observe active seccomp confinement"
+            assert proc.returncode == 0, (cases, proc.returncode, error)
         assert len(output) <= 2048
         answer = json.loads(output)
         if "Err" in answer:

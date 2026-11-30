@@ -207,6 +207,10 @@ def main():
         stress_base = workload(live, 10000, [3], False, "stress_baseline")
         stress = workload(live, 10000, [3], True, "stress")
         recovery = workload(live, 10000, [3], False, "recovery")
+        # The kernel frees BPF objects asynchronously after the last FD closes.
+        deadline = time.monotonic() + 5
+        while bpf_objects() != objects and time.monotonic() < deadline:
+            time.sleep(0.1)
         clean = bpf_objects() == objects
         emit("STRESS", {"baseline_hz":stress_base["achieved_hz"],"achieved_hz":stress["achieved_hz"],
                         "post_detach_hz":recovery["achieved_hz"],"reclaimed_objects":clean})
