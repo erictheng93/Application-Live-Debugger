@@ -82,6 +82,31 @@ def check_audit_retention(live):
     archived.rename(live.root / "archived-by-operator")
     assert live.cli("cancel", live.inspect(ENTRY))["probe_detached"]
 
+
+def check_audit_share(live):
+    # While the archive waits, two actors each get (4 MiB - 2 x 512 KiB) / 2 admission bytes.
+    # A restart recharges actor 1000 from the journal, leaving room for its register only.
+    share = (4 * 1024 * 1024 - 2 * 512 * 1024) // 2
+    live.agent.kill()
+    live.agent.wait()
+    (live.root / "agent.sock").unlink(missing_ok=True)
+    (live.root / "audit.previous.jsonl").write_bytes(b"")
+    journal = live.root / "audit.jsonl"
+    filler = json.dumps({"time": 1, "record": {"actor": 1000, "detail": {"action": "register"}}}) + "\n"
+    rows = (share - 2048) // len(filler)
+    journal.write_text(filler * rows)
+    os.chmod(journal, 0o600)
+    Live.start_agent(live)
+    live.cli("inspect", request={**ENTRY, "max_events": 1}, error="quota_exceeded")
+    live.cli("register", "second", actor=1002)
+    other = live.cli("inspect", request={**SECOND, "max_events": 1}, actor=1002)["session_id"]
+    assert live.cli("cancel", other, actor=1002)["probe_detached"]
+    records = [json.loads(r)["record"] for r in journal.read_text().splitlines()[rows:]]
+    assert [r["detail"]["action"] for r in records if r["actor"] == 1002] == ["register", "attach", "cancel"], records
+    assert not any(r["actor"] == 1000 and r["detail"]["action"] == "attach" for r in records), records
+    print("An actor that spent its audit share was refused while another actor attached and was recorded")
+
+
 def check_cross_actor(live):
     live.cli("register", "second", actor=1002)
     live.cli("register", "second", error="unauthorized")
@@ -149,6 +174,7 @@ def main():
         check_cross_actor(live)
         check_audit_fields(live)
         check_audit_retention(live)
+        check_audit_share(live)
     print("Denial rotation preserved operation receipts, protected archival space allowed cancellation, and admission resumed after archival.")
     print("Authorized status and cancellation succeeded while a separate resolver was stopped.")
 

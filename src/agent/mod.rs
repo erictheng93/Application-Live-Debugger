@@ -484,7 +484,11 @@ pub async fn run() -> Result<()> {
         .map_err(|_| "entropy_failed")?;
     let actors: std::collections::HashSet<_> =
         policy.applications.iter().map(|a| a.actor_uid).collect();
-    let audit = Arc::new(Audit::open(dir.clone(), policy.policy_id.clone())?);
+    let audit = Arc::new(Audit::open(
+        dir.clone(),
+        policy.policy_id.clone(),
+        actors.len(),
+    )?);
     let sessions = Arc::new(Sessions {
         entries: Mutex::new(Registry::default()),
         audit: audit.clone(),

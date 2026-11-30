@@ -32,8 +32,8 @@
 | FR-103 函式歸屬 | O3 對照檔只留下 `unused`。修正同時檢查已知同址符號，以及由可信建置提供、綁定 ELF SHA-256 的函式名稱與入口 PC。缺少可區分來源的證據時，在掛載前回覆 `ambiguous_symbol`。 |
 | FR-102／107 返回與展開 | 入口與每個可驗證的近端 ret 都掛一般 uprobe。已在 Linux 6.6.142 的 musl fixture 驗證 panic 展開、正常返回、遞迴配對、多個出口與尾呼叫拒絕。 |
 | SEC-07 解析與驗證 | 保留原本的固定反例。每次另產生 64 組 DWARF 變異、36 個具來源真值的函式，以及 4,096 組測試 operand 界限的計畫。各測試印出可重播的 seed。 |
-| SEC-08 稽核與控制 | 拒絕計數獨立寫入。操作封存檔保存至管理員移出，空間不足時拒絕新掛載並預留結束紀錄空間。磁碟同步移出共用鎖，取消時先卸載再回報稽核結果。 |
-| SEC-06 停用 | 受保護的 `capture.disabled` 會拒絕新掛載並卸載既有探針。目標 CPU 連續兩個觀察區間超過政策上限，會停止該 PID 的擷取。CPU 指標涵蓋整個目標程序，服務延遲告警可由外部監控觸發停用。 |
+| SEC-08 稽核與控制 | 拒絕計數獨立寫入。操作封存檔保存至管理員移出，空間不足時拒絕新掛載並預留結束紀錄空間。封存檔待移出期間，各 actor 均分掛載額度，單一 actor 用盡只拒絕自己（`quota_exceeded`）。磁碟同步移出共用鎖，取消時先卸載再回報稽核結果。 |
+| SEC-06 停用 | 受保護的 `capture.disabled` 會拒絕新掛載並卸載既有探針。目標 CPU 連續兩個觀察區間超過政策上限，會停止該 PID 的擷取，停止前已擷取的事件仍列入報告。上限須低於主機 CPU 數乘以 100。CPU 指標涵蓋整個目標程序，服務延遲告警可由外部監控觸發停用。 |
 | NFR-04 壓測 | 原先的三秒測試只涵蓋短暫負載，較低層的核心測試已有獨立的 ring 滿載案例。新增持續送流、額度內更新 session、消費端背壓、恢復與物件回收測試，逐筆核對 fixture 回應。 |
 
 修補版 release agent 的 SHA-256 前綴為 `7c64b4dc`。O0–O3 的 1,300 筆成功擷取（O0 僅返回值 100 筆，O1–O3 各 400 筆）均與 fixture 真值一致且零遺失。固定案例加上本次產生的變異共 87 筆，解析 worker 全部在時限內結束，32 筆回覆明確拒絕。三個 seed 均已印出（解析變異、產生式 ELF/DWARF、validator），可用 `--seed`、`ALD_PARSER_SEED`、`ALD_VALIDATOR_SEED` 重播。[掛載與函式矩陣](../tests/acceptance/evidence/gaps-matrix.serial.log.gz)、[解析器](../tests/acceptance/evidence/gaps-parser.serial.log.gz)、[產生式測試與 seed](../tests/acceptance/evidence/gaps-generated.log.gz)

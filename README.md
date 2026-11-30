@@ -69,7 +69,7 @@ MCP 用戶端透過 stdio 啟動 `ald-mcp`，可呼叫 `inspect_variable`、`ses
 
 `approval_ref`（選填，英數與 `-_.:$`，最多 128 字元）是管理員核准紀錄的編號，會寫入每筆稽核紀錄。政策載入時，函式或變數名稱含敏感字詞即拒絕整份政策，例如 password、passwd、secret、token、credential、cookie、apikey、authorization，或完整單字 pin、cvv、ssn、card、auth、session、key、private、otp、jwt（以 `_`、`::`、數字及大小寫切分單字）。被拒絕的欄位會以 `sensitive_field: 函式.變數` 印在 stderr；Phase 1 沒有例外機制。
 
-C 字串需要逐欄位授權。在 application 設定 `"public_strings": [{"function": "calculate_total", "variable": "state", "location": {"kind": "function_entry"}, "literals": ["ready", "pending"]}]`，且該函式、變數及位置必須正好對應一個已核准欄位。舊的以變數名稱為鍵的物件格式會讓同名變數在所有函式都能解碼，因此政策載入會拒絕。有效字串只有符合公開標籤規則且在清單中才會輸出。其餘內容整欄遮罩。快照在程序記憶體中保留至 session 結束後約 60 秒。掛載前會先將核准資料寫入執行目錄的 `audit.jsonl` 並同步至磁碟。取消會先卸載，再確認稽核寫入結果。操作紀錄滿 4 MiB 時封存為 `audit.previous.jsonl`。封存檔仍在且目前檔案進入最後 512 KiB 時，新的註冊與掛載會回覆 `audit_failed`，剩餘空間保留給結束紀錄。管理員應定期將封存檔移至受控儲存以恢復接收。政策拒絕另依使用者、操作和原因計數，每秒彙寫至 `denials.jsonl`，上限為目前及上一個各 4 MiB 的檔案。程序異常終止時，尚在記憶體中的拒絕計數可能遺失。
+C 字串需要逐欄位授權。在 application 設定 `"public_strings": [{"function": "calculate_total", "variable": "state", "location": {"kind": "function_entry"}, "literals": ["ready", "pending"]}]`，且該函式、變數及位置必須正好對應一個已核准欄位。舊的以變數名稱為鍵的物件格式會讓同名變數在所有函式都能解碼，因此政策載入會拒絕。有效字串只有符合公開標籤規則且在清單中才會輸出。其餘內容整欄遮罩。快照在程序記憶體中保留至 session 結束後約 60 秒。掛載前會先將核准資料寫入執行目錄的 `audit.jsonl` 並同步至磁碟。取消會先卸載，再確認稽核寫入結果。操作紀錄滿 4 MiB 時封存為 `audit.previous.jsonl`。封存檔仍在且目前檔案進入最後 512 KiB 時，新的註冊與掛載會回覆 `audit_failed`，剩餘空間保留給結束紀錄。封存檔仍在時，目前檔案扣除兩份 512 KiB 保留後，由政策中的 actor 均分。每次核准掛載另預扣 4 KiB 給結束紀錄。額度用盡的 actor 再註冊或掛載會回覆 `quota_exceeded`，其他 actor 的額度不受影響，結束紀錄照常寫入。Agent 重啟時依目前檔案重新計算各 actor 用量。管理員應定期將封存檔移至受控儲存以恢復接收。政策拒絕另依使用者、操作和原因計數，每秒彙寫至 `denials.jsonl`，上限為目前及上一個各 4 MiB 的檔案。程序異常終止時，尚在記憶體中的拒絕計數可能遺失。
 
 ## 管理員停用與效能保護
 
