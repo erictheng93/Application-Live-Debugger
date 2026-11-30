@@ -67,7 +67,11 @@ def main():
         notes = output("readelf", "-nW", binary)
         if digest != identity["sha256"] or f'Build ID: {identity["build_id"]}' not in notes:
             raise ValueError("ELF identity mismatch")
-        pcs = {int(m, 16) for m in re.findall(r"^\s*([0-9a-f]+):\s+\t?[0-9a-f]{2}\s", output("objdump", "-d", binary), re.M)}
+        disassembly = {int(a, 16): text for a, text in re.findall(
+            r"^\s*([0-9a-f]+):\s+\t?(?:[0-9a-f]{2} )+\s*\t(.*)$", output("objdump", "-d", binary), re.M)}
+        pcs = set(disassembly)
+        starts = {row.split()[2]: int(row.split()[0], 16) for row in output("nm", "-C", "--defined-only", binary).splitlines()
+                  if len(row.split()) == 3}
         results = {}
         for function, variable, line, width in [
             ("fixture_quantity", "sequence", None, 4),
@@ -78,8 +82,22 @@ def main():
             if "pc" in info:
                 check_site(binary, code, info, pcs, width, line)
             results[f"{function}.{variable}"] = info
-        if opt == 0 and any("register_address" in results[k].get("operand", {}) for k in ("calculate_total.quantity", "fixture_quantity.sequence")):
-            raise ValueError("O0 parameter stack home precedes the fixture prologue store")
+        qualified = lookup(binary, "ald_fixture::calculate_total", "quantity")
+        if qualified != results["calculate_total.quantity"]:
+            raise ValueError(f"qualified lookup differs {qualified}")
+        denied(["./ald-artifact", binary, "other::calculate_total", "quantity"], {"ambiguous_symbol"})
+        for key, function in (("calculate_total.quantity", "ald_fixture::calculate_total"),
+                              ("fixture_quantity.sequence", "fixture_quantity")):
+            info, start = results[key], starts[function]
+            home = info.get("operand", {}).get("register_address")
+            if opt and info.get("pc") != start:
+                raise ValueError(f"O{opt} entry parameter not at the symbol address {info}")
+            if opt == 0:
+                # A stack home is captured only after objdump shows the prologue's store to it.
+                if home is None or home["register"] != 7 or not any(
+                        start <= ip < info["pc"] and re.search(rf"mov\S*\s+%\w+,0x{home['displacement']:x}\(%rsp\)$", text)
+                        for ip, text in disassembly.items()):
+                    raise ValueError(f"O0 parameter stack home precedes the fixture prologue store {info}")
         if opt == 3 and any("pc" not in v for v in results.values()):
             raise ValueError(f"missing release fixture location {results}")
         denied(["./ald-artifact", binary, "calculate_total", "subtotal", "900000"], {"unavailable"})
@@ -93,7 +111,12 @@ def main():
     sites = [int(row.split()[0], 16) for row in symbols if row.endswith(("6unused", "7observe"))]
     assert len(set(sites)) == 2, "the no-merge build must preserve distinct addresses"
     denied(["./ald-artifact", "scopes", "duplicate", "value"], {"ambiguous_symbol"})
-    denied(["./ald-artifact", "scopes", "scoped", "key", str(markers["inner"])], {"ambiguous_symbol"})
+    # The inner binding shadows the outer one at the inner line; the live matrix checks its value.
+    inner = lookup("scopes", "scoped", "key", markers["inner"])
+    if not output("addr2line", "-e", "scopes", hex(inner["pc"])).strip().endswith(f"scope_fixture.rs:{markers['inner']}"):
+        raise RuntimeError(f"shadowed variable resolved outside its line {inner}")
+    # A line of an inlined helper is not a line of the function it was inlined into.
+    denied(["./ald-artifact", "scopes", "scoped", "value", str(markers["helper"])], {"unavailable"})
     outer = lookup("scopes", "scoped", "key", markers["outer"])
     if outer.get("type_name") != "u32":
         raise RuntimeError("unique outer variable failed to resolve")

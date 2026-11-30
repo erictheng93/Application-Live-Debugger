@@ -338,7 +338,7 @@ impl State {
                 };
                 if !attach {
                     return Ok(Prepared::Reply(
-                        json!({"status":"available","variable":grant.field.variable,"type":resolved.type_name,"location":grant.field.location}),
+                        json!({"status":"available","variable":grant.field.variable,"type":resolved.type_name,"location":grant.field.location,"pc":resolved.pc}),
                     ));
                 }
                 let cost = if matches!(grant.field.location, Location::FunctionReturn {}) {

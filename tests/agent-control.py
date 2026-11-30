@@ -6,7 +6,7 @@ from pathlib import Path
 import signal
 import time
 
-from live import ENTRY, LOCAL, Live
+from live import ENTRY, LOCAL, RETURN, Live
 
 SECOND = {**ENTRY, "application_id": "second"}
 
@@ -136,6 +136,12 @@ def main():
         finally:
             os.kill(parser, signal.SIGCONT)
         assert pending.result(timeout=10)["status"] == "available"
+        # Left stopped, the real worker is killed and reaped at the agent's wall-clock limit.
+        started = time.monotonic()
+        pending = pool.submit(live.cli, "resolve", request=RETURN, error="resolver_limit")
+        parser = stop_parser(live.agent.pid)
+        pending.result(timeout=15)
+        assert time.monotonic() - started < 10 and not Path(f"/proc/{parser}").exists()
         records = [json.loads(row)["record"] for row in
                    (live.root / "audit.jsonl").read_text().splitlines()]
         assert any(row.get("actor") == 1000 and row["detail"].get("action") == "cancel"

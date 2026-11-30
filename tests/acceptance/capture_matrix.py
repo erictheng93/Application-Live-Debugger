@@ -1,6 +1,7 @@
 """Compare every delivered event from actual Linux probes with the fixture truth table."""
 import hashlib
 import json
+import shutil
 from pathlib import Path
 
 from live import ENTRY, LOCAL, RETURN, Live
@@ -20,6 +21,17 @@ def main():
             live.cli("inspect", request=field, error="ambiguous_symbol")
             assert live.hit(3) == "3,-47,-796"
     print("MERGE_GUARD erased and retained aliases rejected before attachment", flush=True)
+    markers = {line.rsplit("// ", 1)[-1]: number for number, line in
+               enumerate(Path("scope_fixture.rs").read_text().splitlines(), 1) if "// " in line}
+    shadowing = [({**ENTRY, "function": "scoped", "variable": "key",
+                   "location": {"kind": "source_line", "line": markers[mark]}}, delta) for mark, delta in (("inner", 3), ("outer", 5))]
+    with Live(fixture="./scopes", fields=[f for f, _ in shadowing]) as live:
+        for field, delta in shadowing:
+            session = live.inspect(field, count=5)
+            assert [live.hit(n) for n in range(5)] == [f"{n},{n-50},{17*n-847}" for n in range(5)]
+            final = live.wait(session)
+            assert [e["result"] for e in final["events"]] == [{"status": "captured", "value": n + delta} for n in range(5)], final
+    print("SHADOW_GUARD inner and outer `key` bindings captured their known values", flush=True)
     unwind = {**RETURN, "function": "maybe_unwind"}
     entry = {**ENTRY, "function": "maybe_unwind", "variable": "value"}
     with Live(fixture="./unwind", fields=[unwind, entry]) as live:
@@ -30,6 +42,14 @@ def main():
         final = live.wait(session)
         assert final["probe_detached"] and [e["result"]["value"] for e in final["events"]] == [42, 3]
         print("UNWIND_GUARD caught panic and ordinary return verified after rejected attach", flush=True)
+    # A return approval that wrongly claims non-unwinding is still refused: the image can raise an unwind.
+    shutil.copy("./unwind", "./unwind-claimed")
+    claimed = json.loads(Path("./unwind.ald-build.json").read_text())
+    claimed["non_unwinding_functions"] = ["ald_fixture::maybe_unwind"]
+    Path("./unwind-claimed.ald-build.json").write_text(json.dumps(claimed))
+    with Live(fixture="./unwind-claimed", fields=[unwind]) as live:
+        live.cli("inspect", request=unwind, error="unsupported_unwind")
+    print("UNWIND_GUARD ELF with an unwind entry point refused a claimed non-unwinding return probe", flush=True)
     for opt in range(4):
         fixture = f"./fixture-{opt}"
         cases = [(ENTRY, lambda n:n), (quantity, lambda n:n-50),

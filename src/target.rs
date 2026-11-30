@@ -25,6 +25,10 @@ pub struct Approval {
     pub pid: u32,
     pub uid: u32,
     pub start_time_ticks: u64,
+    /// Required real, effective, saved and filesystem GID. Without it the four must be
+    /// equal, so a UID-only approval never covers a set-group-ID elevated process.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gid: Option<u32>,
     pub artifact: ArtifactId,
     #[serde(default)]
     pub build_evidence: Option<BuildEvidence>,
@@ -204,6 +208,16 @@ fn check_owner(status: &[u8], approval: &Approval) -> Result<()> {
     if ids.next().is_some() {
         return Err("unauthorized");
     }
+    let gids = field(b"Gid:")
+        .ok_or("unauthorized")?
+        .split_ascii_whitespace()
+        .map(|v| v.parse::<u32>().ok())
+        .collect::<Option<Vec<_>>>()
+        .ok_or("unauthorized")?;
+    let expected = approval.gid.or(gids.first().copied());
+    if gids.len() != 4 || gids.iter().any(|g| Some(*g) != expected) {
+        return Err("unauthorized");
+    }
     Ok(())
 }
 
@@ -297,6 +311,31 @@ impl Drop for ExecMarker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owner_requires_uids_and_unelevated_or_approved_gids() {
+        let mut approval: Approval = serde_json::from_value(serde_json::json!({
+            "boot_id": "b", "pid": 7, "uid": 1001, "start_time_ticks": 1,
+            "artifact": {"build_id": "i", "sha256": "d"}
+        }))
+        .unwrap();
+        let status = |gid: &str| format!("Tgid:\t7\nUid:\t1001\t1001\t1001\t1001\nGid:\t{gid}\n");
+        let check = |a: &Approval, gid| check_owner(status(gid).as_bytes(), a);
+        assert_eq!(check(&approval, "1001\t1001\t1001\t1001"), Ok(()));
+        // A set-group-ID image raises the effective, saved and filesystem GIDs.
+        assert_eq!(check(&approval, "1001\t42\t42\t42"), Err("unauthorized"));
+        assert_eq!(check(&approval, "1001\t1001\t1001"), Err("unauthorized"));
+        assert_eq!(
+            check_owner(b"Tgid:\t7\nUid:\t1001\t1001\t1001\t1001\n", &approval),
+            Err("unauthorized")
+        );
+        approval.gid = Some(42);
+        assert_eq!(check(&approval, "42\t42\t42\t42"), Ok(()));
+        assert_eq!(
+            check(&approval, "1001\t1001\t1001\t1001"),
+            Err("unauthorized")
+        );
+    }
 
     #[test]
     fn stat_parses_opaque_comm_and_rejects_zombies() {

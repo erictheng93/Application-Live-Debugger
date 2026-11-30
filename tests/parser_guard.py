@@ -51,6 +51,39 @@ def fuzz_sections(elf, rng, count):
         yield sample
 
 
+def load_offset(elf, pc):
+    # Independent of the resolver: map the PC through the executable PT_LOAD headers.
+    phoff, = struct.unpack_from("<Q", elf, 32)
+    entsize, count = struct.unpack_from("<HH", elf, 54)
+    offsets = []
+    for i in range(count):
+        kind, flags, offset, addr, _, size = struct.unpack_from("<IIQQQQ", elf, phoff + i * entsize)
+        if kind == 1 and flags & 1 and addr <= pc < addr + size:
+            offsets.append(offset + pc - addr)
+    return offsets
+
+
+def described_location(path):
+    # binutils readelf is a second DWARF decoder: return the location and type of
+    # `sequence` in fixture_quantity, or None if it cannot describe them.
+    dump = subprocess.run(["readelf", "--debug-dump=info", path], capture_output=True, text=True).stdout
+    dies, function = [], None
+    for line in dump.splitlines():
+        if line.startswith(" <") and "Abbrev Number" in line:
+            dies.append((int(line[2:line.index(">")]), line, {}))
+        elif dies and "DW_AT_" in line:
+            name, _, value = line.partition("DW_AT_")[2].partition(":")
+            dies[-1][2][name.strip()] = value.strip()
+    def name(attrs):
+        return attrs.get("name", "").rsplit(": ", 1)[-1]
+    for depth, header, attrs in dies:
+        if "DW_TAG_subprogram" in header:
+            function = depth if name(attrs) == "fixture_quantity" else None
+        elif function is not None and depth == function + 1 and name(attrs) == "sequence":
+            return attrs.get("location"), attrs.get("type")
+    return None
+
+
 def assert_confinement(proc):
     # Observe the real worker only after its filter is active. It runs single-
     # threaded and holds just the three protocol descriptors at this point.
@@ -84,6 +117,12 @@ def main():
     elf = fixture.read_bytes()
     identity = json.loads(subprocess.check_output(["./ald-artifact", str(fixture)]))
     evidence = json.loads(Path("ald-fixture.ald-build.json").read_text())
+    entry = int(next(row.split()[0] for row in subprocess.check_output(["nm", "--defined-only", str(fixture)], text=True).splitlines()
+                     if row.endswith(" fixture_quantity")), 16)
+    # Source and ABI truth: the first u32 argument is in rdi (DWARF register 5) at the symbol address.
+    truth = {"value_type": "unsigned", "pc": entry, "file_offset": load_offset(elf, entry)[0], "type_name": "u32",
+             "byte_width": 4, "operand": {"register": 5}}
+    original = described_location(str(fixture))
     field = {"application_id": "fixture", "function": "fixture_quantity", "variable": "sequence",
              "location": {"kind": "function_entry"}}
     with tempfile.TemporaryFile() as output:
@@ -119,17 +158,24 @@ def main():
                 assert proc.returncode == 0, (cases, proc.returncode, error)
         assert len(output) <= 2048
         answer = json.loads(output)
-        if cases == 1:
-            assert answer["Ok"]["type_name"] == "u32", answer
-        elif "Err" in answer:
+        if "Err" in answer:
+            assert cases > 1, answer
             rejected += 1
-        elif not is_generated:
-            assert answer["Ok"]["type_name"] == "u32", answer
-        else:
-            # Mutated type information can legitimately resolve to a different scalar.
-            assert answer["Ok"]["byte_width"] in (1, 2, 4, 8), (cases, answer)
+        elif answer["Ok"] != truth:
+            # Only a mutation that a second decoder also sees as changing the variable may
+            # change the answer; anything else is a wrongly reported success.
+            Path("mutated").write_bytes(data)
+            changed = described_location("mutated")
+            assert changed is not None and changed != original, (is_generated, cases, answer, changed)
+            print(f"Parser case {cases} resolved its mutated description {changed}", flush=True)
     assert rejected >= 7
-    print(f"Parser sandbox passed {cases} replayable ELF/DWARF cases; {rejected} rejected.")
+    # The worker rejects an input larger than the approved maximum before reading it.
+    with tempfile.TemporaryFile() as source:
+        source.truncate(256 * 1024 * 1024 + 1)
+        proc = subprocess.run(["./ald-agent", "--resolve-worker", "{}"], stdin=source, capture_output=True, timeout=8,
+                              env={"ALD_PARSER_PARENT_PID": str(os.getpid())})
+        assert proc.returncode and not proc.stdout, proc
+    print(f"Parser sandbox passed {cases} replayable ELF/DWARF cases; {rejected} rejected; every success matched source/ABI truth; oversized input refused.")
 
 
 if __name__ == "__main__":

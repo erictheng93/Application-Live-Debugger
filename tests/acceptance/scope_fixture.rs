@@ -22,6 +22,13 @@ fn observe(value: u32) -> u32 {
     black_box(value)
 }
 
+// Inlined into `scoped`; its line belongs to this function's source, not `scoped`'s.
+#[inline(always)]
+fn tripled(value: u32) -> u32 {
+    let mixed = black_box(value) ^ 0x5a5a;
+    black_box(mixed) // helper
+}
+
 #[inline(never)]
 fn scoped(value: u32, nested: bool) -> u32 {
     let key = black_box(value + 5);
@@ -29,6 +36,7 @@ fn scoped(value: u32, nested: bool) -> u32 {
         let key = black_box(value + 3);
         observe(key); // inner
     }
+    black_box(tripled(value));
     observe(key) // outer
 }
 
@@ -49,6 +57,7 @@ fn main() {
     for line in std::io::stdin().lock().lines() {
         let n: u32 = line.unwrap().parse().unwrap();
         let n = observe(black_box(n));
+        black_box(scoped(n, black_box(true)));
         println!("{n},{},{}", i64::from(n) - 50, 17 * i64::from(n) - 847);
     }
 }
@@ -65,3 +74,4 @@ std::arch::global_asm!(
 pub extern "C" fn ald_first_name(value: u32) -> u32 {
     black_box(value).wrapping_mul(11)
 }
+

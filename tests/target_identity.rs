@@ -31,6 +31,7 @@ fn approval(pid: u32, elf: &Path) -> Approval {
         // SAFETY: getuid has no arguments or safety preconditions.
         uid: unsafe { libc::getuid() },
         start_time_ticks: ticks.parse().unwrap(),
+        gid: None,
         build_evidence: None,
         artifact: Artifact::parse(&fs::read(elf).unwrap()).unwrap().id,
     }
@@ -132,6 +133,39 @@ fn same_inode_exec_revokes_existing_registration() {
     assert_eq!(target.revalidate(), Err("target_exited"));
     drop(child.stdin.take());
     assert!(child.wait().unwrap().success());
+}
+
+#[test]
+#[ignore = "requires an isolated root Linux guest"]
+fn elevated_or_unapproved_gid_is_rejected() {
+    let mut approved = approval(std::process::id(), &env::current_exe().unwrap());
+    // SAFETY: getgid has no arguments or safety preconditions.
+    let gid = unsafe { libc::getgid() };
+    approved.gid = Some(gid.wrapping_add(1));
+    assert_eq!(
+        Target::register(approved.clone()).err(),
+        Some("unauthorized")
+    );
+    approved.gid = Some(gid);
+    let target = Target::register(approved).unwrap();
+    std::thread::scope(|scope| {
+        let (ready, changed) = std::sync::mpsc::channel();
+        let (release, done) = std::sync::mpsc::channel::<()>();
+        scope.spawn(move || {
+            // Raise only this thread's effective GID, as a set-group-ID exec would.
+            // SAFETY: integer credentials for one disposable thread in the root guest.
+            assert_eq!(
+                unsafe { libc::syscall(libc::SYS_setresgid, -1i32, 65534i32, -1i32) },
+                0
+            );
+            ready.send(()).unwrap();
+            let _ = done.recv();
+        });
+        changed.recv().unwrap();
+        let validation = target.revalidate_for_attach();
+        drop(release);
+        assert_eq!(validation, Err("unauthorized"));
+    });
 }
 
 #[test]
