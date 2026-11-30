@@ -261,6 +261,7 @@ Session：requested → validated → active → stopping → completed / failed
 | 高權限 Agent / parser | 權限分離、隔離、fuzz、核准及外部安全審查。 |
 | bpftrace 沙盒不可充分證明 | Optional、預設關閉；未通過審查則限定測試環境。 |
 | NFR-03 與 §7.1 事件上限衝突（已決議） | 原訂 1% 取樣於 1,000 hits/s 下 30 秒約產生 300 筆事件，超過單一 session 100 筆上限，session 約 10 秒即停止。決議：維持 100 筆上限，改以 0.25% 取樣率在單一 30 秒 session 內完成 29 秒量測（0.3% 時每組約 9% 機率因隨機波動耗盡額度）；每次命中的 trap 成本與取樣率無關，量測仍反映掛載開銷。 |
+| 敏感名稱一律拒絕（已決議） | 整數與布林值沒有內容可供檢查，名稱是唯一的敏感訊號；函式名稱也納入，因為 `verify_pin(value)` 這類參數名稱本身不含敏感字。決議：Phase 1 維持無例外拒絕，命中時整份政策載入失敗並於 stderr 指出該欄位；`cache_key`、`session_id`、`create_session` 等常見名稱因此無法核准，列為已知限制。需獨立核准的例外機制併入 FR-304（Phase 3），不在 Phase 1 以單一管理員旗標實作。 |
 | addr2line 未採用（已決議） | Resolver 需要逐列檢查 is_stmt、指令邊界與不連續 PC 範圍，直接使用 gimli 行號程式；addr2line 的查詢介面不提供這些資訊，故自必要函式庫移除。 |
 | 開源治理、SLO、資料保留 | 專案名稱、授權、支持矩陣、正式效能 SLO、維護者/審查人、保留政策待產品方確認。 |
 

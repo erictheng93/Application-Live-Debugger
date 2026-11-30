@@ -70,7 +70,7 @@ error 5 為 `_URC_END_OF_STACK`：展開須經過的 frame 返回位址已被換
 
 ## 相容性
 
-完整 DWARF、PIE、x86-64 little-endian 為本次測試組合。O1、O2、O3 均有入口、返回與原始碼行的成功案例。O0 的 stack home 在 prologue 寫入前回報 `unavailable`，同一行有多段不連續 PC 則回報 `ambiguous_location`。返回值與耗時擷取（FR-107）只支援不展開的映像（`panic=abort`，且不含展開入口符號）；預設 panic=unwind 的 Rust 建置回覆 `unsupported_unwind`，因為展開穿過 uretprobe frame 會使目標 abort（見「返回探針與展開」）。部署時須提供相符的核心 BTF、可用的 uprobe / kprobe PMU，以及所有可能 CPU 上的憑證撤銷監控。Phase 1 的 P1 項目中，`&str`、通用單層 `&T`、獨立符號檔、更多 CFI 規則及 LTO 組合保留至後續驗證。ARM64、非同步函式與 Web Dashboard 屬後續階段。
+完整 DWARF、PIE、x86-64 little-endian 為本次測試組合。O1、O2、O3 均有入口、返回與原始碼行的成功案例。O0 的 stack home 在 prologue 寫入前回報 `unavailable`，同一行有多段不連續 PC 則回報 `ambiguous_location`。返回值與耗時擷取（FR-107）只支援不展開的映像（`panic=abort`，且不含展開入口符號）；預設 panic=unwind 的 Rust 建置回覆 `unsupported_unwind`，因為展開穿過 uretprobe frame 會使目標 abort（見「返回探針與展開」）。部署時須提供相符的核心 BTF、可用的 uprobe / kprobe PMU，以及所有可能 CPU 上的憑證撤銷監控。政策中函式或變數名稱含敏感字詞（含完整單字 `key`、`session`、`auth`、`card`、`pin` 等）即拒絕整份政策，沒有例外機制，agent 於 stderr 以 `sensitive_field: 函式.變數` 指出該欄位；`cache_key`、`session_id` 這類常見名稱在 Phase 1 無法擷取，例外核准併入 FR-304。Phase 1 的 P1 項目中，`&str`、通用單層 `&T`、獨立符號檔、更多 CFI 規則及 LTO 組合保留至後續驗證。ARM64、非同步函式與 Web Dashboard 屬後續階段。
 
 ## 先前版本的效能與發布門檻
 

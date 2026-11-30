@@ -410,9 +410,12 @@ fn validate_policy(policy: &Policy) -> Result<()> {
             if f.application_id != app.application_id
                 || !valid_id(&f.variable)
                 || !valid_id(&f.function)
-                || sensitive_name(&f.variable)
-                || sensitive_name(&f.function)
             {
+                return Err("invalid_policy");
+            }
+            if sensitive_name(&f.variable) || sensitive_name(&f.function) {
+                // The whole policy is refused, so the administrator must be told which entry.
+                eprintln!("sensitive_field: {}.{}", f.function, f.variable);
                 return Err("invalid_policy");
             }
         }
