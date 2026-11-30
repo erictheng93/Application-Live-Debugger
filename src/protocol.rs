@@ -59,6 +59,8 @@ pub const ERROR_CODES: &[&str] = &[
     "malformed_dwarf",
     "invalid_build_evidence",
     "resolver_limit",
+    "pointer_cycle",
+    "path_too_deep",
     // The sandboxed resolver worker could not run or returned an invalid reply (SEC-07).
     "resolver_unavailable",
     "invalid_response",
@@ -106,6 +108,7 @@ pub struct SessionId {
 )]
 pub enum Command {
     Register { application_id: String },
+    Builtin(crate::builtin::Activation),
     Resolve(Inspect),
     Inspect(Inspect),
     Status(SessionId),
@@ -304,7 +307,7 @@ mod tests {
             "redacted",
         ];
         assert_eq!(&ERROR_CODES[..prd.len()], prd);
-        assert_eq!(ERROR_CODES.len(), 43);
+        assert_eq!(ERROR_CODES.len(), 45);
         let unique: std::collections::HashSet<_> = ERROR_CODES.iter().collect();
         assert_eq!(unique.len(), ERROR_CODES.len());
         // A crashed or misbehaving resolver is distinguishable from an agent failure.

@@ -1,0 +1,246 @@
+"""Guest builtin workload and host-side replay of raw agent snapshots against HTTP receipts."""
+import asyncio
+import base64
+from collections import Counter, defaultdict
+import gzip
+import hashlib
+import json
+import os
+import ssl
+from pathlib import Path
+import sys
+import time
+
+PROBES = ("http", "sql", "sync", "future_terminal", "future")
+CANARIES = ("private-header-canary", "phase2-private-sql-canary", "SELECT pg_sleep", "octet_length($2")
+SPANS = ("http", "sync", "future", "sql")
+FINGERPRINTS = ("pg_sleep_octet_length_v1", "pg_sleep_length_v1")
+
+
+def encode(value):
+    return json.dumps(value, separators=(",", ":"), sort_keys=True).encode()
+
+
+def scan(raw):
+    assert all(s.encode() not in raw for s in CANARIES), "private data in capture surface"
+
+
+def emit(record):
+    data = base64.b64encode(gzip.compress(encode(record), mtime=0)).decode()
+    for i in range(0, len(data), 1024):
+        print("WEB_DATA", data[i:i+1024])
+    print("WEB_END", flush=True)
+
+
+async def batch(live, requests, gated):
+    import httpx
+
+    tls = ssl.create_default_context(cafile=os.environ["ALD_TLS_CERT"])
+    base = f"https://{live.client.host}:{live.client.port}"
+    async with httpx.AsyncClient(base_url=base, http2=True, verify=tls, timeout=60, trust_env=False,
+                                 limits=httpx.Limits(max_connections=1)) as client:
+        assert (await client.get("/peak")).http_version == "HTTP/2"
+        async def issue(sequence, mode):
+            headers = {"x-fixture-canary":"private-header-canary"}
+            if gated:
+                headers["x-ald-batch"] = "1"
+            response = await client.get(f"/request/{sequence}/{mode}", headers=headers)
+            assert response.http_version == "HTTP/2"
+            context, *spans = response.json()
+            assert len(spans) == len(SPANS) and all(type(s) is int and s > 0 for s in spans)
+            return dict(sequence=sequence, mode=mode, status=response.status_code, context=context,
+                        spans=dict(zip(SPANS, spans)))
+        return await asyncio.wait_for(asyncio.gather(*(issue(*r) for r in requests)), 90)
+
+
+def get_number(live, path):
+    live.client.request("GET", path)
+    response = live.client.getresponse()
+    assert response.status == 200
+    return int(response.read())
+
+
+def capture(live, idx, probes, requests, gated):
+    ids = {k: live.cli("builtin", "fixture", k)["session_id"] for k in probes}
+    receipts = asyncio.run(batch(live, requests, gated))
+    sessions = {}
+    for probe, sid in ids.items():
+        deadline = time.monotonic() + 3
+        expected = sum(probe != "sql" or mode != "cancel" for _, mode in requests)
+        while True:
+            status = live.cli("status", sid)
+            if probe == "future":
+                delivered = sum(e["result"].get("value", {}).get("phase") in ("ready", "cancel")
+                                for e in status["events"])
+            else:
+                delivered = status["captured"]
+            if delivered >= expected or status["probe_detached"] or time.monotonic() >= deadline:
+                break
+            time.sleep(.05)
+        if not status["probe_detached"]:
+            status = live.cli("cancel", sid)
+        assert status["probe_detached"], status["reason"]
+        sessions[probe] = status
+    return dict(batch=idx, gated=gated, receipts=receipts, sessions=sessions)
+
+
+def check(records):
+    contexts, spans, observations = set(), set(), []
+    counts, http, fingerprints = Counter(), Counter(), Counter()
+    per_probe = defaultdict(Counter)
+    for rec in records:
+        receipts, expected = {}, {}
+        for r in rec["receipts"]:
+            seq, mode, context = r["sequence"], r["mode"], r["context"]
+            assert context > 0 and context not in contexts
+            contexts.add(context)
+            assert not spans.intersection(r["spans"].values()) and len(set(r["spans"].values())) == 4
+            spans.update(r["spans"].values())
+            tag = seq % 251 + 1
+            assert tag not in receipts
+            receipts[tag] = r
+            assert r["status"] == {"error": 500, "cancel": 408}.get(mode, 200)
+            for probe in rec["sessions"]:
+                if probe != "sql" or mode != "cancel":
+                    expected[probe, tag] = 1
+        seen = defaultdict(list)
+        for probe, snap in rec["sessions"].items():
+            counts["kernel_drops"] += snap["dropped"]
+            counts["not_captured"] += sum(snap["not_captured"].values())
+            assert snap["probe_detached"] and snap["captured"] == len(snap["events"])
+            statuses = Counter()
+            for event in snap["events"]:
+                assert event["session_id"] == snap["session_id"] and event["build_id"] == snap["build_id"]
+                assert event["function"] == f"ald_{probe}_v1" and event["result"]["status"] == "captured"
+                v = event["result"]["value"]
+                tag = v["workload_tag"]
+                r = receipts.get(tag)
+                if not r:
+                    counts["unexpected"] += 1
+                    continue
+                op = "future" if probe == "future_terminal" else probe
+                mode, phase = r["mode"], v["phase"]
+                expected_id = None if mode == "unknown" else r["context"]
+                key = probe, tag
+                seen[key].append(phase)
+                counts["cross_request_mismatches"] += int(v["request_id"] != expected_id)
+                mismatch = v["request_id"] != expected_id or v["operation"] != op
+                if op == "http":
+                    mismatch |= v["http_status"] != r["status"]
+                    statuses[str(v["http_status"])] += 1
+                    if rec["gated"]:
+                        http[str(v["http_status"])] += 1
+                if op == "sql":
+                    mismatch |= v["query_fingerprint"] != FINGERPRINTS[r["sequence"] % 2]
+                    fingerprints[v["query_fingerprint"]] += 1
+                if op == "sql" and mode == "slow":
+                    assert v["elapsed_us"] >= 75000
+                if op == "sync" and mode == "sync_slow":
+                    assert v["elapsed_us"] >= 8000
+                if rec["gated"]:
+                    counts["unknown" if v["request_id"] is None else "associated"] += 1
+                    per_probe[probe]["unknown" if v["request_id"] is None else "associated"] += 1
+                counts["mismatches"] += int(mismatch)
+                if len(seen[key]) > 1 and probe != "future":
+                    counts["duplicates"] += 1
+                # The sealed timeline groups markers within this bounded capture session.
+                row = {k: v[k] for k in ("request_id", "workload_tag", "operation", "phase", "elapsed_us",
+                                         "http_status", "query_fingerprint")}
+                row["span_id"] = (snap["session_id"] << 8) | tag
+                observations.append((event["timestamp_ns"], row))
+            if probe == "http":
+                assert snap["sampled_http_status_counts"] == dict(statuses)
+        for key in expected:
+            probe, tag = key
+            phases = seen.pop(key, [])
+            if not phases:
+                counts["missing"] += 1
+                continue
+            if probe in ("future", "future_terminal"):
+                end = "cancel" if receipts[tag]["mode"] == "cancel" else "ready"
+                if probe == "future":
+                    assert phases[0] == "start" and phases[-1] == end and set(phases[1:-1]) == {"poll"}, phases
+                else:
+                    assert phases == [end], phases
+            else:
+                assert phases == ["end"], phases
+        counts["unexpected"] += sum(map(len, seen.values()))
+    lost = counts["missing"]
+    n = counts["associated"] + counts["unknown"]
+    rate = counts["associated"] / (n + lost)
+    summary = dict(requests=sum(len(r["receipts"]) for r in records if r["gated"]),
+                   statuses=http, fingerprints=fingerprints, by_probe=per_probe, **counts,
+                   association_rate=rate, loss_rate=lost/(n+lost), timeline_rows=len(observations))
+    summary.update(missing=lost, duplicates=counts["duplicates"])
+    assert not any(counts[k] for k in ("mismatches","unexpected","kernel_drops","not_captured","missing")), summary
+    assert summary["requests"] == 1000 and rate >= .95 and len(fingerprints) == 2, summary
+    assert http == {"200":980,"408":10,"500":10}, summary
+    assert summary["duplicates"] == 0
+    assert counts["unknown"] and all(c["unknown"] > 0 for c in per_probe.values())
+    reference = next(r for r in records[0]["receipts"] if r["mode"] == "slow")
+    summary["slow_receipt"] = dict(request_id=reference["context"], http_status=reference["status"],
+                                   query_fingerprint=FINGERPRINTS[reference["sequence"] % 2], sequence=reference["sequence"])
+    return summary, [row for _, row in sorted(observations, key=lambda pair: pair[0])]
+
+
+def run(live):
+    records = []
+    for f in live.fields:
+        live.cli("resolve", request=f)
+    started = int(time.time())
+    for i in range(10):
+        requests = [(n, {0:"unknown", 1:"slow", 2:"sync_slow", 3:"error", 4:"cancel"}.get(n%100, "ok"))
+                    for n in range(i*100+1, i*100+101)]
+        rec = capture(live, i, PROBES[:-1], requests, True)
+        emit(rec)
+        records.append(rec)
+        print("WEB_BATCH", i, {p: (s["reason"],s["captured"],s["dropped"]) for p,s in rec["sessions"].items()}, flush=True)
+    focus = capture(live, "lifecycle", ("future",), [(1001,"slow"),(1002,"cancel")], False)
+    emit(focus)
+    records.append(focus)
+    summary, _ = check(records)
+    live.agent_output.seek(0)
+    output = live.agent_output.read()
+    scan(output)
+    audits = {}
+    for p in live.root.glob("*.jsonl*"):
+        content = p.read_bytes()
+        scan(content)
+        audits[p.name] = [json.loads(line) for line in content.splitlines()]
+    assert audits.get("audit.jsonl")
+    for record in records:
+        for status in record["sessions"].values():
+            scan(encode(status))
+    summary.update(peak_concurrent=get_number(live,"/peak"), fixture_drops=get_number(live,"/drops"),
+                   transport="TLS + HTTP/2, one multiplexed connection per batch", started_at=started, agent_output_bytes=len(output),
+                   span_id_source="(agent session_id << 8) | decoded workload_tag")
+    assert summary["peak_concurrent"] >= 100 and summary["fixture_drops"] == 0
+    emit(dict(audits=audits, agent_output=output.decode(), summary=summary))
+    print("WEB_TRUTH", encode(summary).decode(), flush=True)
+
+
+def export(serial, directory):
+    opener = gzip.open if serial.suffix == ".gz" else open
+    with opener(serial,"rt") as f:
+        lines = f.read().splitlines()
+    assert "ALD_GUEST_EXIT=0" in lines
+    records, parts = [], []
+    for line in lines:
+        if line.startswith("WEB_DATA "):
+            parts.append(line.split()[1])
+        elif line == "WEB_END":
+            records.append(json.loads(gzip.decompress(base64.b64decode("".join(parts), validate=True))))
+            parts.clear()
+    assert not parts
+    audit = records.pop()
+    summary, rows = check(records)
+    assert all(audit["summary"][k] == v for k,v in summary.items())
+    directory.mkdir(parents=True,exist_ok=True)
+    timeline = b"".join(encode(row)+b"\n" for row in rows)
+    (directory/"agent-timeline.jsonl").write_bytes(timeline)
+    (directory/"agent-observations.jsonl.gz").write_bytes(gzip.compress(b"".join(encode(r)+b"\n" for r in records+[audit]),mtime=0))
+    (directory/"kernel-truth.json").write_text(json.dumps(dict(audit["summary"],timeline_sha256=hashlib.sha256(timeline).hexdigest()),indent=2)+"\n")
+
+
+if __name__ == "__main__":
+    export(Path(sys.argv[1]), Path(sys.argv[2]))

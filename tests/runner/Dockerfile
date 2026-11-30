@@ -4,6 +4,8 @@ RUN apk add --no-cache cpio && apk add --no-cache --no-scripts linux-virt=6.6.14
     && mkdir -p /guest/etc/apk && cp -r /etc/apk/keys /etc/apk/repositories /guest/etc/apk/ \
     && apk --root /guest --initdb add --no-cache --no-scripts alpine-base binutils bpftool=6.6.31-r0 python3 \
     && chroot /guest /bin/busybox --install -s /bin
+ARG PHASE2_DB=0
+RUN if [ "$PHASE2_DB" = 1 ]; then apk --root /guest add --no-cache --no-scripts postgresql16 py3-httpx=0.27.0-r1 py3-h2=4.1.0-r3 openssl; fi
 COPY init ald_env.py /guest/
 RUN mkdir -p /guest/dev /guest/proc /guest/sys /guest/work /guest/tmp \
     && cd /guest && find . | cpio -o -H newc | gzip -1 > /guest.cpio.gz

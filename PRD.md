@@ -150,6 +150,10 @@ Phase 1 P1：`&str`（pointer + length，不使用 C 字串規則）、有限單
 | FR-208 | Symbol Registry | 上傳/註冊符號及 source revision；驗證 artifact digest/Build ID，限制檔案大小及解析資源；相符才可顯示 source/掛載。 |
 | FR-209 | 管理及整合 | RBAC、OIDC 或等效身份、稽核查詢、撤銷、事件保留；OTLP 可選整合，僅輸出已脫敏事件。 |
 
+Phase 2 的 Axum／Tokio／SQLx adapter 採用版本化 marker ABI。應用提供 request context、同步與 HTTP／SQL 耗時、HTTP 狀態及 Future 生命週期；Aya 從已驗證 build 的 marker 參數擷取這些量測。登錄時應驗證 ABI 描述與 build 身分。此模式需要應用埋點，應用端量測的準確度以獨立 fixture 真值檢驗。
+
+FR-203–205 的關聯率、錯配、遺失與狀態分佈須以 agent 實際輸出對照客戶端回執計算，unknown、缺筆與重複需分別列示。每個 session 維持最多 100 筆。功能驗證可將 1,000 個請求分成十批，每批 100 並行並驗證實際重疊；NFR-03 仍使用規定的連續量測視窗。
+
 ### 5.1 內建探針優先序
 
 P0：同步函式延遲、Axum/Hyper HTTP request latency、SQLx/PostgreSQL 慢查詢、Tokio context adapter；P1：Process、Syscall、TCP、Memory allocation、Mutex、stack traces；P2：更多 framework、通用 profiling、TLS 診斷。非必要不讀取明文 payload。所有 adapter 須依版本/Build 驗證，不以函式名稱猜測 ABI。

@@ -97,7 +97,12 @@ case "${ALD_RUNNER_MODE:-qemu}" in
     qemu) ;;
     *) echo "ALD_RUNNER_MODE must be direct or qemu" >&2; exit 2 ;;
 esac
-image=$(docker build -q -t ald-phase1-runner "$runner_dir")
+case "${ALD_GUEST_POSTGRES:-0}" in
+    0) image=ald-phase1-runner ;;
+    1) image=ald-phase2-runner ;;
+    *) echo "invalid ALD_GUEST_POSTGRES" >&2; exit 2 ;;
+esac
+docker build -q --build-arg "PHASE2_DB=${ALD_GUEST_POSTGRES:-0}" -t "$image" "$runner_dir" >/dev/null
 accel=${ALD_ACCEL:-auto}
 if [ "$accel" = auto ]; then
     accel=tcg

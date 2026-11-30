@@ -102,7 +102,7 @@ jobs:
         id: supply_chain
         continue-on-error: true
         run: |
-          scripts/release/supply-chain.sh 2>&1 | tee target/release-evidence/supply-chain.log
+          scripts/release/supply-chain.sh phase-one 2>&1 | tee target/release-evidence/supply-chain.log
       - name: Target identity
         id: identity
         continue-on-error: true

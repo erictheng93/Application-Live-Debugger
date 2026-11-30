@@ -43,7 +43,7 @@ fn mutated_plans_and_events_enforce_wire_limits() {
         );
         assert_eq!(
             WirePlan { mode: v, ..scalar }.valid(),
-            matches!(v, SCALAR | RETURN | C_STRING)
+            matches!(v, SCALAR | RETURN | C_STRING | MEMBER)
         );
         assert_eq!(
             WirePlan {
@@ -234,14 +234,130 @@ fn other_wire_versions_are_rejected_on_both_sides() {
     };
     assert!(plan.valid() && event.valid(&plan));
     // The BPF object runs this same plan check, so a mismatched host and object never capture.
-    for version in [0, 1, VERSION + 1, u32::MAX] {
+    for version in [0, 1, VERSION - 1, VERSION + 1, u32::MAX] {
         assert!(!WirePlan { version, ..plan }.valid());
         assert!(!RawEvent { version, ..event }.valid(&plan));
     }
     assert_eq!(core::mem::offset_of!(WirePlan, version), 40);
-    // Version 3 carries the sampling rate as a u16 in units of 0.01%.
-    assert_eq!(VERSION, 3);
+    // Version 4 retains the sampling and identity offsets from v3.
+    assert_eq!(VERSION, 4);
     assert_eq!(core::mem::offset_of!(WirePlan, sample_rate), 54);
     assert_eq!(core::mem::offset_of!(WirePlan, start_ticks), 64);
     assert_eq!(core::mem::offset_of!(RawEvent, version), 24);
+}
+
+#[test]
+fn member_reads_only_pointer_slots_before_the_leaf() {
+    let mut plan = WirePlan {
+        session_id: 1,
+        started_ns: 1,
+        deadline_ns: 2,
+        file_offset: 1,
+        version: VERSION,
+        pid: 1,
+        max_events: 1,
+        sample_rate: 1,
+        operand: REGISTER,
+        leader_offset: 8,
+        start_offset: 16,
+        mode: MEMBER,
+        width: 4,
+        link_count: 2,
+        links: [8, 16, 0],
+        offset: 12,
+        ..Default::default()
+    };
+    assert!(plan.valid());
+    let mut reads = Vec::new();
+    assert_eq!(
+        member_address(&plan, 100, |address| {
+            reads.push(address);
+            match address {
+                108 => Some(200),
+                216 => Some(300),
+                _ => panic!("unexpected adjacent field read"),
+            }
+        }),
+        Ok(312)
+    );
+    assert_eq!(reads, [108, 216]);
+    assert_eq!(
+        member_address(&plan, 0, |_| panic!("null root")),
+        Err(NULL_POINTER)
+    );
+    assert_eq!(
+        member_address(&plan, u64::MAX - 12, |_| panic!("wrapping pointer slot")),
+        Err(ADDRESS_OVERFLOW)
+    );
+    assert_eq!(member_address(&plan, 100, |_| Some(0)), Err(NULL_POINTER));
+    assert_eq!(member_address(&plan, 100, |_| Some(100)), Err(CYCLE));
+    plan.link_count = 0;
+    assert_eq!(
+        member_address(&plan, u64::MAX - 13, |_| panic!("no links")),
+        Err(ADDRESS_OVERFLOW)
+    );
+    plan.link_count = 4;
+    assert!(!plan.valid());
+}
+
+#[test]
+fn vector_layout_and_payload_must_agree() {
+    let plan = WirePlan {
+        version: VERSION,
+        session_id: 1,
+        pid: 1,
+        started_ns: 1,
+        deadline_ns: 2,
+        file_offset: 1,
+        max_events: 1,
+        sample_rate: 1,
+        register: 5,
+        operand: REGISTER,
+        leader_offset: 8,
+        start_offset: 16,
+        mode: VECTOR,
+        width: 4,
+        has_capacity: 1,
+        capacity_offset: 0,
+        data_offset: 8,
+        length_offset: 16,
+        ..Default::default()
+    };
+    assert!(plan.valid());
+    for invalid in [
+        WirePlan {
+            has_capacity: 0,
+            ..plan
+        },
+        WirePlan {
+            capacity_offset: 1,
+            ..plan
+        },
+        WirePlan {
+            length_offset: 9,
+            ..plan
+        },
+        WirePlan {
+            link_count: 4,
+            ..plan
+        },
+    ] {
+        assert!(!invalid.valid());
+    }
+    let event = RawEvent {
+        version: VERSION,
+        session_id: 1,
+        timestamp_ns: 1,
+        duration_ns: 0,
+        reserved: 0,
+        status: CAPTURED,
+        len: 0,
+        data: [0; 256],
+    };
+    for len in 0..=257 {
+        assert_eq!(
+            RawEvent { len, ..event }.valid(&plan),
+            len <= 64 && len % 4 == 0
+        );
+    }
 }

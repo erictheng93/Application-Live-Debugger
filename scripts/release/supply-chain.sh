@@ -1,5 +1,5 @@
 #!/bin/sh
-# Scan both resolved dependency graphs. Full reports and a compact summary go to target/release-evidence,
+# Scan the resolved dependency graphs. Full reports and a compact summary go to target/release-evidence,
 # outside the checkout's tracked files, so later runs do not record a dirty tree.
 set -eu
 repo=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
@@ -8,41 +8,49 @@ out=target/release-evidence/supply-chain
 mkdir -p "$out"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-for workspace in runtime probe; do
-    case "$workspace" in runtime) dir=. ;; probe) dir=probe ;; esac
+scan_status=0
+case "${1:-all}" in
+    phase-one) workspaces="runtime probe" ;;
+    phase-two) workspaces="trace control-plane" ;;
+    all) workspaces="runtime probe trace control-plane" ;;
+    *) exit 2 ;;
+esac
+for workspace in $workspaces; do
+    case "$workspace" in runtime) dir=. ;; *) dir=$workspace ;; esac
     cargo fetch --manifest-path "$dir/Cargo.toml" --locked
-    cargo audit --file "$dir/Cargo.lock" --json > "$out/$workspace-rustsec.json"
+    cargo audit --file "$dir/Cargo.lock" --json > "$out/$workspace-rustsec.json" || scan_status=1
     cargo deny --manifest-path "$dir/Cargo.toml" --locked \
         --config "$repo/scripts/release/deny.toml" check --show-stats advisories bans licenses sources > "$out/$workspace-licenses.log" 2>&1 || {
         cat "$out/$workspace-licenses.log" >&2
-        exit 1
+        scan_status=1
     }
 done
 # cargo-cyclonedx writes beside manifests. Work in a snapshot so reports and
 # Cargo's metadata resolution cannot modify the checkout or either lockfile.
 tar --exclude=target --exclude=.git -cf "$tmp/src.tar" Cargo.toml Cargo.lock \
-    rust-toolchain.toml .cargo fixtures src probe tests
+    rust-toolchain.toml .cargo fixtures src probe tests trace control-plane
 mkdir "$tmp/src"
 tar -xf "$tmp/src.tar" -C "$tmp/src"
 (
     cd "$tmp/src"
     export CARGO_NET_OFFLINE=true
-    cargo cyclonedx --manifest-path Cargo.toml --format json --all --target x86_64-unknown-linux-musl --spec-version 1.6
-    cargo cyclonedx --manifest-path probe/Cargo.toml --format json --all --target bpfel-unknown-none --spec-version 1.6
+    for workspace in $workspaces; do
+        dir=$workspace
+        target=x86_64-unknown-linux-musl
+        case "$workspace" in runtime) dir=. ;; probe) target=bpfel-unknown-none ;; esac
+        cargo cyclonedx --manifest-path "$dir/Cargo.toml" --format json --all --target "$target" --spec-version 1.6
+        cmp "$repo/$dir/Cargo.lock" "$dir/Cargo.lock"
+        if [ "$workspace" = probe ]; then dir=probe/ebpf; fi
+        cp "$dir/"*.cdx.json "$repo/$out/"
+    done
 )
-cmp Cargo.lock "$tmp/src/Cargo.lock"
-cmp probe/Cargo.lock "$tmp/src/probe/Cargo.lock"
-for manifest in Cargo.toml probe/ebpf/Cargo.toml; do
-    dir=$(dirname "$manifest")
-    # The generator names files after package.name (e.g. ald-ebpf.cdx.json).
-    cp "$tmp/src/$dir/"*.cdx.json "$out/"
-done
 # Compact summary of the reports above. Unmaintained notices must match a documented ignore in deny.toml.
-python3 - "$out" scripts/release/deny.toml target/release-evidence/supply-chain-summary.json <<'SUMMARY'
+python3 - "$out" scripts/release/deny.toml target/release-evidence/supply-chain-summary.json $workspaces <<'SUMMARY'
 import hashlib, json, re, subprocess, sys
 from pathlib import Path
 
-out, deny, dest = map(Path, sys.argv[1:])
+out, deny, dest = map(Path, sys.argv[1:4])
+workspaces = sys.argv[4:]
 allowed = set(re.findall(r'id = "(RUSTSEC-[0-9-]+)"', deny.read_text()))
 
 
@@ -55,9 +63,11 @@ summary = {"tools": {"rustc": version("rustc", "-V"), "cargo": version("cargo", 
                      "cargo-audit": version("cargo", "audit", "--version"),
                      "cargo-deny": version("cargo", "deny", "--version"),
                      "cargo-cyclonedx": version("cargo", "cyclonedx", "--version")},
-           "lockfile_sha256": {f: hashlib.sha256(Path(f).read_bytes()).hexdigest() for f in ("Cargo.lock", "probe/Cargo.lock")},
+           "lockfile_sha256": {f: hashlib.sha256(Path(f).read_bytes()).hexdigest() for w in workspaces for f in ["Cargo.lock" if w == "runtime" else w + "/Cargo.lock"]},
            "deny_toml_sha256": hashlib.sha256(deny.read_bytes()).hexdigest(), "workspaces": {}}
-for name, sbom in (("runtime", "application-live-debugger"), ("probe", "ald-ebpf")):
+for name, sbom in (("runtime", "application-live-debugger"), ("probe", "ald-ebpf"), ("trace", "ald-trace"), ("control-plane", "ald-control-plane")):
+    if name not in workspaces:
+        continue
     audit = json.loads((out / f"{name}-rustsec.json").read_text())
     notices = [w["advisory"]["id"] for kind in audit.get("warnings", {}).values() for w in kind if w.get("advisory")]
     if set(notices) - allowed:
@@ -70,8 +80,9 @@ for name, sbom in (("runtime", "application-live-debugger"), ("probe", "ald-ebpf
         "rustsec_database": {k: audit["database"].get(k) for k in ("advisory-count", "last-commit", "last-updated")},
         "cargo_deny_checks": "advisories bans licenses sources",
         "cargo_deny_result": [" ".join(m) for m in re.findall(r"(advisories|bans|licenses|sources) (ok|FAILED)", "\n".join(deny_log))]}
-ran = {result for w in summary["workspaces"].values() for result in w["cargo_deny_result"]}
-if ran != {f"{check} ok" for check in ("advisories", "bans", "licenses", "sources")}:
-    raise SystemExit(f"cargo-deny did not report ok for all four checks: {sorted(ran)}")
 dest.write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n")
+for name, result in summary["workspaces"].items():
+    if set(result["cargo_deny_result"]) != {f"{check} ok" for check in ("advisories", "bans", "licenses", "sources")}:
+        raise SystemExit(f"{name}: dependency checks failed; see {dest}")
 SUMMARY
+exit "$scan_status"

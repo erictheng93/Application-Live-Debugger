@@ -9,7 +9,7 @@ use aya_ebpf::{
     helpers::{
         bpf_get_current_pid_tgid, bpf_get_current_task, bpf_get_current_uid_gid,
         bpf_get_prandom_u32, bpf_ktime_get_ns, bpf_probe_read_kernel, bpf_probe_read_user,
-        bpf_probe_read_user_str_bytes,
+        bpf_probe_read_user_buf, bpf_probe_read_user_str_bytes,
     },
     macros::{kprobe, map, raw_tracepoint, uprobe},
     maps::{Array, LruHashMap, Queue, RingBuf},
@@ -178,6 +178,57 @@ fn c_string(plan: &WirePlan, regs: *const pt_regs, data: &mut [u8; 256]) -> Opti
 }
 
 #[inline(always)]
+fn member(plan: &WirePlan, regs: *const pt_regs, data: &mut [u8; 256]) -> Result<u16, u8> {
+    let reg = register(regs, plan.register).ok_or(READ_FAILED)?;
+    let root = reg
+        .checked_add_signed(plan.argument as i64)
+        .ok_or(ADDRESS_OVERFLOW)?;
+    let word = |address| {
+        if can_read(plan) {
+            unsafe { bpf_probe_read_user(address as *const u64).ok() }
+        } else {
+            None
+        }
+    };
+    let object = member_address(plan, root, word)?;
+    let (address, len) = if plan.mode == MEMBER {
+        (object, u16::from(plan.width))
+    } else {
+        let length = word(checked_address(object, plan.length_offset, 8)?).ok_or(READ_FAILED)?;
+        if plan.has_capacity != 0 {
+            let capacity =
+                word(checked_address(object, plan.capacity_offset, 8)?).ok_or(READ_FAILED)?;
+            if length > capacity {
+                return Err(READ_FAILED);
+            }
+        }
+        if length > if plan.mode == TEXT { 256 } else { 16 } {
+            return Err(TRUNCATED);
+        }
+        if length == 0 {
+            return Ok(0);
+        }
+        let len = length * u64::from(plan.width);
+        if len > 256 {
+            return Err(TRUNCATED);
+        }
+        let ptr = word(checked_address(object, plan.data_offset, 8)?).ok_or(READ_FAILED)?;
+        (checked_address(ptr, 0, len as u16)?, len as u16)
+    };
+    if !can_read(plan) {
+        return Err(READ_FAILED);
+    }
+    // Preserve this local bound at the helper call for the Linux 6.6 verifier.
+    let len = unsafe { core::ptr::read_volatile(&u32::from(len)) };
+    if len == 0 || len > 256 {
+        return Err(READ_FAILED);
+    }
+    unsafe { bpf_probe_read_user_buf(address as *const u8, &mut data[..len as usize]) }
+        .map_err(|_| READ_FAILED)?;
+    Ok(len as u16)
+}
+
+#[inline(always)]
 fn emit(plan: &WirePlan, regs: *const pt_regs, duration: Option<u64>, now: u64) -> Option<()> {
     // A successful pop atomically consumes one host-approved ticket across all CPUs.
     let ticket = TICKETS.pop().ok()??;
@@ -211,6 +262,14 @@ fn emit(plan: &WirePlan, regs: *const pt_regs, duration: Option<u64>, now: u64) 
     event.timestamp_ns = before_read;
     if plan.mode == RETURN && duration.is_none() {
         event.status = UNMATCHED;
+    } else if plan.mode >= MEMBER {
+        match member(plan, regs, &mut event.data) {
+            Ok(len) => {
+                event.status = CAPTURED;
+                event.len = len;
+            }
+            Err(status) => event.status = status,
+        }
     } else if plan.mode == C_STRING {
         if let Some((status, len)) = c_string(plan, regs, &mut event.data) {
             event.status = status;

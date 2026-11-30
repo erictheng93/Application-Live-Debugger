@@ -1,5 +1,6 @@
 use application_live_debugger::{
     artifact::MAX_ELF_BYTES,
+    builtin::VERSION as ADAPTER_VERSION,
     privacy::sensitive_name,
     protocol::{Command, Reply, Request, Response, read_frame, wire_code, write_frame},
     request::{Field, Location},
@@ -43,6 +44,8 @@ struct Application {
     actor_uid: u32,
     approval: Approval,
     fields: Vec<Field>,
+    #[serde(default)]
+    adapter_version: Option<u8>,
     /// Policy JSON gives a percentage (0.01..=100, in steps of 0.01); stored in units of 0.01%.
     #[serde(default = "sample_default", deserialize_with = "sample_rate")]
     sample_percent: u16,
@@ -227,7 +230,7 @@ impl Sessions {
         let operation = match &command {
             Command::Register { .. } => "register",
             Command::Resolve(_) => "resolve",
-            Command::Inspect(_) => "inspect",
+            Command::Inspect(_) | Command::Builtin(_) => "inspect",
             Command::Status(_) => "status",
             Command::Cancel(_) => "cancel",
         };
@@ -251,13 +254,14 @@ impl Sessions {
                             "build_id":approval.artifact.build_id,"sha256":approval.artifact.sha256}),
                         )?;
                         target.revalidate()?;
+                        let reply = registration(&application_id, &target);
                         state
                             .lock()
                             .map_err(|_| "agent_failed")?
                             .targets
                             .entry(application_id.clone())
                             .or_insert(target);
-                        Ok(json!({"application_id":application_id,"registered":true}))
+                        Ok(reply)
                     }
                     Prepared::Attach(job) => self.attach(*job),
                 }
@@ -270,10 +274,17 @@ impl Sessions {
     }
 }
 
+fn registration(application_id: &str, target: &Target) -> Value {
+    let approval = target.approval();
+    json!({"application_id":application_id,"registered":true,"pid":approval.pid,
+        "boot_id":approval.boot_id,"start_time_ticks":approval.start_time_ticks,
+        "build_id":approval.artifact.build_id,"sha256":approval.artifact.sha256})
+}
+
 struct State {
     policy: Policy,
     targets: HashMap<String, Arc<Target>>,
-    resolutions: HashMap<Field, Resolution>,
+    resolutions: HashMap<(Field, bool), Resolution>,
     audit: Arc<Audit>,
     object: Arc<Vec<u8>>,
     next_id: u64,
@@ -282,6 +293,10 @@ struct State {
 }
 impl State {
     fn prepare(&mut self, actor: u32, command: Command) -> Result<Prepared> {
+        let builtin = match &command {
+            Command::Builtin(request) => Some(request.probe),
+            _ => None,
+        };
         match command {
             Command::Status(_) | Command::Cancel(_) => Err("invalid_request"),
             Command::Register { application_id } => {
@@ -293,17 +308,24 @@ impl State {
                     .ok_or("unauthorized")?;
                 if let Some(target) = self.targets.get(&application_id) {
                     target.revalidate()?;
-                    return Ok(Prepared::Reply(
-                        json!({"application_id":application_id,"registered":true}),
-                    ));
+                    return Ok(Prepared::Reply(registration(&application_id, target)));
                 }
                 let target = Target::register(app.approval.clone())?;
                 Ok(Prepared::Register(application_id, Arc::new(target)))
             }
-            command @ (Command::Resolve(_) | Command::Inspect(_)) => {
-                let attach = matches!(command, Command::Inspect(_));
-                let (Command::Resolve(input) | Command::Inspect(input)) = command else {
-                    unreachable!()
+            command @ (Command::Resolve(_) | Command::Inspect(_) | Command::Builtin(_)) => {
+                let attach = !matches!(command, Command::Resolve(_));
+                let input = match command {
+                    Command::Resolve(input) | Command::Inspect(input) => input,
+                    Command::Builtin(request) => {
+                        if request.adapter_version != ADAPTER_VERSION {
+                            return Err("version_mismatch");
+                        }
+                        serde_json::from_value(json!({"application_id":request.application_id,
+                            "function":request.probe.symbol(),"variable":"measurement","location":{"kind":"function_entry"}}))
+                            .map_err(|_| "invalid_request")?
+                    }
+                    _ => unreachable!(),
                 };
                 let app = self
                     .policy
@@ -311,11 +333,21 @@ impl State {
                     .iter()
                     .find(|a| a.actor_uid == actor && a.application_id == input.application_id())
                     .ok_or("unauthorized")?;
+                if builtin.is_some() && app.adapter_version != Some(ADAPTER_VERSION) {
+                    return Err("version_mismatch");
+                }
                 let target = self
                     .targets
                     .get(&app.application_id)
                     .ok_or("unregistered_target")?
                     .clone();
+                if input
+                    .expected_target
+                    .as_ref()
+                    .is_some_and(|e| !e.matches(target.approval()))
+                {
+                    return Err("build_mismatch");
+                }
                 let grant = input.authorize(&app.fields)?;
                 let performance_trip = self
                     .performance_trips
@@ -327,16 +359,23 @@ impl State {
                 }
                 target.revalidate()?;
                 let public_strings = app.public_strings.iter().find(|p| p.covers(grant.field));
-                let resolved = match self.resolutions.entry(grant.field.clone()) {
+                let resolved = match self
+                    .resolutions
+                    .entry((grant.field.clone(), builtin.is_some()))
+                {
                     std::collections::hash_map::Entry::Occupied(entry) => entry.get().clone(),
                     std::collections::hash_map::Entry::Vacant(entry) => entry
                         .insert(application_live_debugger::parser_guard::resolve(
                             &target,
                             grant.field,
                             public_strings.is_some(),
+                            builtin.is_some(),
                         )?)
                         .clone(),
                 };
+                if builtin.is_some() && (resolved.type_name != "u64" || resolved.byte_width != 8) {
+                    return Err("unsupported_type");
+                }
                 if !attach {
                     return Ok(Prepared::Reply(
                         json!({"status":"available","variable":grant.field.variable,"type":resolved.type_name,"location":grant.field.location,"pc":resolved.pc}),
@@ -347,12 +386,16 @@ impl State {
                 let id = self.next_id;
                 self.next_id = self.next_id.checked_add(1).ok_or("quota_exceeded")?;
                 let approval = &app.approval;
-                let context = json!({"session_id":id,"application":app.application_id,
+                let mut context = json!({"session_id":id,"application":app.application_id,
                     "approval_ref":app.approval_ref,"pid":approval.pid,"start_time_ticks":approval.start_time_ticks,
                     "boot_id":approval.boot_id,"target_uid":approval.uid,"build_id":approval.artifact.build_id,
                     "sha256":approval.artifact.sha256,"function":grant.field.function,"variable":grant.field.variable,
                     "location":grant.field.location,"duration_seconds":grant.duration_seconds,
                     "max_events":grant.max_events,"actor":actor,"policy":self.policy.policy_id});
+                if let Some(probe) = builtin {
+                    context["builtin"] = json!(probe);
+                    context["adapter_version"] = json!(ADAPTER_VERSION);
+                }
                 Ok(Prepared::Attach(Box::new(capture::Capture {
                     id,
                     actor,
@@ -360,6 +403,7 @@ impl State {
                     target,
                     object: self.object.clone(),
                     resolution: resolved,
+                    builtin,
                     context,
                     seconds: grant.duration_seconds,
                     events: grant.max_events,
@@ -394,6 +438,7 @@ fn validate_policy(policy: &Policy) -> Result<()> {
     for app in &policy.applications {
         if !valid_id(&app.application_id)
             || !seen.insert(&app.application_id)
+            || app.adapter_version.is_some_and(|v| v != ADAPTER_VERSION)
             || app.fields.len() > 128
             || !(1..=10_000).contains(&app.sample_percent)
             || app.max_target_cpu_percent == 0
@@ -415,6 +460,8 @@ fn validate_policy(policy: &Policy) -> Result<()> {
         for f in &app.fields {
             if f.application_id != app.application_id
                 || !valid_id(&f.variable)
+                || f.variable.split('.').count() > 4
+                || f.variable.split('.').any(str::is_empty)
                 || !valid_id(&f.function)
             {
                 return Err("invalid_policy");

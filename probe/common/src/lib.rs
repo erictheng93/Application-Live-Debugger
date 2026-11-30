@@ -1,7 +1,7 @@
 //! Internal little-endian wire format. All padding is explicit.
 #![no_std]
 
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 /// Sampling is in units of 0.01%: 1 is 0.01%, 10_000 is every hit.
 pub const SAMPLE_ALL: u16 = 10_000;
 /// Linux reports /proc/PID/stat starttime in USER_HZ ticks (100 on x86-64).
@@ -14,6 +14,13 @@ pub const REGISTER_BIT: u8 = 5;
 pub const SCALAR: u8 = 1;
 pub const RETURN: u8 = 2;
 pub const C_STRING: u8 = 3;
+
+pub const MEMBER: u8 = 4;
+pub const TEXT: u8 = 5;
+pub const VECTOR: u8 = 6;
+pub const NULL_POINTER: u8 = 4;
+pub const ADDRESS_OVERFLOW: u8 = 5;
+pub const CYCLE: u8 = 6;
 
 pub const CAPTURED: u8 = 0;
 pub const READ_FAILED: u8 = 1;
@@ -44,6 +51,13 @@ pub struct WirePlan {
     /// BTF-verified offsets of task_struct.group_leader and task_struct.start_boottime.
     pub leader_offset: u32,
     pub start_offset: u32,
+    pub links: [u16; 3],
+    pub offset: u16,
+    pub data_offset: u16,
+    pub length_offset: u16,
+    pub link_count: u8,
+    pub has_capacity: u8,
+    pub capacity_offset: u16,
 }
 
 impl WirePlan {
@@ -70,7 +84,27 @@ impl WirePlan {
             && (self.operand != CONSTANT || self.register == 0)
             && (!matches!(self.operand, MEMORY | REGISTER_VALUE)
                 || (self.argument as i64).unsigned_abs() <= 65536)
+            && self.link_count <= 3
+            && match self.has_capacity {
+                0 => self.capacity_offset == 0 && self.mode != VECTOR,
+                1 => {
+                    matches!(self.mode, TEXT | VECTOR)
+                        && self.capacity_offset.abs_diff(self.data_offset) >= 8
+                        && self.capacity_offset.abs_diff(self.length_offset) >= 8
+                }
+                _ => false,
+            }
+            && (self.mode >= MEMBER || self.link_count == 0 && self.offset == 0)
+            && (matches!(self.mode, TEXT | VECTOR)
+                || self.data_offset == 0 && self.length_offset == 0)
             && match self.mode {
+                MEMBER | TEXT | VECTOR => {
+                    matches!(self.operand, REGISTER | MEMORY | REGISTER_VALUE)
+                        && (self.mode == MEMBER
+                            || self.data_offset.abs_diff(self.length_offset) >= 8)
+                        && (self.mode != TEXT || self.width == 1)
+                        && (self.mode != VECTOR || self.width >= 2)
+                }
                 SCALAR => true,
                 RETURN => self.operand == REGISTER && self.register == 0,
                 C_STRING => self.width == 8 && matches!(self.operand, REGISTER | MEMORY),
@@ -80,6 +114,61 @@ impl WirePlan {
             && task_offset(self.leader_offset)
             && task_offset(self.start_offset)
     }
+}
+
+#[inline(always)]
+pub fn checked_address(base: u64, offset: u16, width: u16) -> Result<u64, u8> {
+    if base == 0 {
+        return Err(NULL_POINTER);
+    }
+    let address = base
+        .checked_add(u64::from(offset))
+        .ok_or(ADDRESS_OVERFLOW)?;
+    address
+        .checked_add(u64::from(width.saturating_sub(1)))
+        .ok_or(ADDRESS_OVERFLOW)?;
+    Ok(address)
+}
+
+/// At most three pointer reads. The caller supplies only a checked word-read helper.
+#[inline(always)]
+pub fn member_address(
+    plan: &WirePlan,
+    root: u64,
+    mut read: impl FnMut(u64) -> Option<u64>,
+) -> Result<u64, u8> {
+    let mut current = root;
+    let mut history = [root, 0, 0];
+    for index in 0..3 {
+        if index >= usize::from(plan.link_count) {
+            break;
+        }
+        let pointer = read(checked_address(current, plan.links[index], 8)?).ok_or(READ_FAILED)?;
+        if pointer == 0 {
+            return Err(NULL_POINTER);
+        }
+        if pointer == root
+            || index >= 1 && pointer == history[1]
+            || index >= 2 && pointer == history[2]
+        {
+            return Err(CYCLE);
+        }
+        if index == 0 {
+            history[1] = pointer;
+        } else if index == 1 {
+            history[2] = pointer;
+        }
+        current = pointer;
+    }
+    checked_address(
+        current,
+        plan.offset,
+        if plan.mode == MEMBER {
+            u16::from(plan.width)
+        } else {
+            1
+        },
+    )
 }
 
 #[inline(always)]
@@ -125,9 +214,12 @@ impl RawEvent {
                         && self.data[len - 1] == 0
                         && !self.data[..len - 1].contains(&0)
                 }
+                CAPTURED if plan.mode == TEXT => true,
+                CAPTURED if plan.mode == VECTOR => plan.width >= 2 && len.is_multiple_of(usize::from(plan.width)) && len / usize::from(plan.width) <= 16,
+                NULL_POINTER | ADDRESS_OVERFLOW | CYCLE => len == 0 && plan.mode >= MEMBER,
                 CAPTURED => len == usize::from(plan.width),
                 READ_FAILED => len == 0,
-                TRUNCATED => len == 0 && plan.mode == C_STRING,
+                TRUNCATED => len == 0 && matches!(plan.mode,C_STRING|TEXT|VECTOR),
                 UNMATCHED => len == 0 && returns && self.duration_ns == 0,
                 _ => false,
             }
@@ -139,7 +231,7 @@ unsafe impl aya::Pod for WirePlan {}
 #[cfg(all(feature = "host", target_os = "linux"))]
 unsafe impl aya::Pod for RawEvent {}
 
-const _: () = assert!(core::mem::size_of::<WirePlan>() == 80);
+const _: () = assert!(core::mem::size_of::<WirePlan>() == 96);
 const _: () = assert!(core::mem::offset_of!(WirePlan, sample_rate) == 54);
 const _: () = assert!(core::mem::size_of::<RawEvent>() == 288);
 

@@ -15,7 +15,7 @@
 
 | # | 問題 | 建議 | 影響的里程碑 |
 | --- | --- | --- | --- |
-| D1 | Request 關聯機制 | 以 `tracing` span 或最小應用 adapter 提供明確 context ID，並在文件揭露前置埋點要求；不以 TID 推斷（FR-204 禁止） | 2C |
+| D1 | Request 關聯機制 | 採用版本化應用 marker ABI 提供明確 context ID、應用量測值及 Future 階段，使用 Aya 擷取並核對獨立回執；不以 TID 推斷（FR-204 禁止） | 2C |
 | D2 | API 服務的行程邊界 | 獨立的無特權服務，經現有 Unix socket 與 agent 通訊；agent 維持唯一高權限元件（SEC-01） | 2D、2E |
 | D3 | Snapshot 與稽核的儲存 | 單機嵌入式資料庫；保留期用 PRD §7.1 的提案值（snapshot 24 小時、稽核 90 天），可由政策縮短 | 2D |
 | D4 | 身份驗證 | OIDC；CI 用本機測試用 IdP，不依賴外部服務 | 2D |
@@ -49,7 +49,7 @@
 | 2B-1 | §5.2 | Axum + Tokio + SQLx + PostgreSQL fixture，可注入延遲、錯誤、取消、跨 worker | fixture 以固定版本建置；每個請求帶唯一測試 ID；注入行為可由測試腳本決定並有獨立真值紀錄 |
 | 2B-2 | FR-203 | 內建探針登錄表：每個 adapter 宣告版本、符號、前置條件 | 版本或符號不符時拒絕啟用並回覆明確錯誤；不以函式名稱猜測 ABI（§5.1） |
 | 2B-3 | FR-203、§5.1 P0 | 同步函式延遲探針 | 與 fixture 注入的已知延遲比對，誤差範圍寫入測試 |
-| 2B-4 | FR-203、FR-205 | Axum／Hyper HTTP 延遲與狀態分佈 | 1,000 個請求的狀態碼分佈與真值一致；不讀取 body 與 headers |
+| 2B-4 | FR-203、FR-205 | Axum／Hyper HTTP 延遲與狀態分佈 | 十批各 100 個並行請求的 agent 狀態碼分佈與客戶端真值一致；不讀取 body 與 headers |
 | 2B-5 | FR-203、FR-205 | SQLx／PostgreSQL 慢查詢 | 測試注入的慢查詢被識別；只輸出正規化查詢指紋與耗時，SQL 參數不出現在任何輸出（canary 測試） |
 | 2B-6 | SEC-06、NFR-04 | 內建探針套用既有配額、TTL、緊急停用 | 壓測下配額不被突破；停用後 5 秒內回收全部核心物件 |
 

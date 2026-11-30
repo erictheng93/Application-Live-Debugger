@@ -1,0 +1,258 @@
+:root {
+  color-scheme: dark;
+  --bg: #101718;
+  --panel: #172022;
+  --rule: #354345;
+  --ink: #edf3ee;
+  --muted: #acbdb8;
+  --mint: #afe6c0;
+  font:
+    15px/1.5 "Inter",
+    system-ui,
+    sans-serif;
+  background: var(--bg);
+  color: var(--ink);
+}
+* {
+  box-sizing: border-box;
+}
+body {
+  margin: 0;
+}
+header {
+  padding: 1rem clamp(1rem, 4vw, 4rem);
+  display: flex;
+  align-items: center;
+  gap: 0.8rem;
+  border-bottom: 1px solid var(--rule);
+}
+.mark {
+  background: var(--mint);
+  color: #102119;
+  font: bold 1.4rem monospace;
+  padding: 0.15rem 0.45rem;
+  border-radius: 4px;
+}
+.spacer {
+  flex: 1;
+}
+main {
+  max-width: 1440px;
+  margin: auto;
+  padding: clamp(1rem, 3.5vw, 3.5rem);
+}
+h1,
+h2 {
+  line-height: 1.15;
+  margin: 0 0 1rem;
+  letter-spacing: -0.035em;
+}
+h1 {
+  font-size: clamp(1.8rem, 3vw, 2.8rem);
+}
+h2 {
+  font-size: 1.35rem;
+}
+p {
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+label {
+  display: grid;
+  gap: 0.4rem;
+  font-size: 0.86rem;
+  color: var(--muted);
+}
+button,
+input,
+select {
+  font: inherit;
+  color: var(--ink);
+  background: #121b1c;
+  border: 1px solid var(--rule);
+  border-radius: 5px;
+  padding: 0.58rem 0.85rem;
+  max-width: 100%;
+}
+button {
+  cursor: pointer;
+}
+button:hover:enabled {
+  border-color: var(--mint);
+}
+:focus-visible {
+  outline: 2px solid var(--mint);
+  outline-offset: 2px;
+}
+button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.primary {
+  color: #10251b;
+  background: var(--mint);
+  font-weight: 650;
+}
+.login {
+  max-width: 30rem;
+  margin: 8vh auto;
+}
+form {
+  display: grid;
+  gap: 1rem;
+}
+.explorer,
+.heading,
+nav,
+.filters {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  flex-wrap: wrap;
+}
+.explorer > div {
+  margin-right: auto;
+}
+.explorer select {
+  min-width: 9rem;
+}
+nav {
+  border-bottom: 1px solid var(--rule);
+  margin: 1.5rem 0;
+  gap: 0.15rem;
+}
+nav button {
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  background: transparent;
+  color: var(--muted);
+}
+nav [aria-current] {
+  border-color: var(--mint);
+  color: var(--ink);
+}
+.columns {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(16rem, 1fr);
+  gap: 1rem;
+}
+article,
+.view:not(#capture),
+#current,
+.login {
+  background: var(--panel);
+  border: 1px solid var(--rule);
+  border-radius: 8px;
+  padding: clamp(1rem, 2vw, 1.8rem);
+}
+#current {
+  margin-top: 1rem;
+}
+.heading {
+  justify-content: space-between;
+}
+.heading h2 {
+  margin: 0;
+}
+#source {
+  overflow: auto;
+  max-height: 32rem;
+  background: var(--bg);
+  border-radius: 4px;
+  font:
+    13px/1.7 "IBM Plex Mono",
+    monospace;
+  padding: 0.5rem;
+}
+.code {
+  display: flex;
+  align-items: baseline;
+  white-space: pre;
+  min-width: max-content;
+}
+.code > :first-child {
+  width: 4.25rem;
+  text-align: right;
+  flex: none;
+  padding: 0 0.8rem;
+  margin-right: 0.6rem;
+  background: none;
+  font: inherit;
+  color: var(--muted);
+  border: 0;
+}
+.code button {
+  text-decoration: underline;
+}
+.code.selected {
+  background: #263e32;
+}
+#availability {
+  margin: 0;
+}
+.filters {
+  align-items: end;
+  margin: 1rem 0;
+}
+.table-wrap {
+  overflow: auto;
+  max-height: 30rem;
+}
+table {
+  border-collapse: collapse;
+  width: 100%;
+  font-size: 0.9rem;
+  margin: 0.75rem 0;
+}
+th,
+td {
+  padding: 0.6rem 0.75rem;
+  border-bottom: 1px solid var(--rule);
+  text-align: left;
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+th {
+  font-weight: 500;
+  color: var(--muted);
+}
+#notice:not(:empty) {
+  border-left: 3px solid #edbb78;
+  padding: 0.6rem 1rem;
+  color: #f1c58e;
+}
+[hidden] {
+  display: none !important;
+}
+@media (max-width: 760px) {
+  .columns {
+    grid-template-columns: 1fr;
+  }
+  .explorer > div {
+    width: 100%;
+  }
+  header {
+    flex-wrap: wrap;
+  }
+  header #identity {
+    font-size: 0.75rem;
+  }
+  main {
+    padding: 0.9rem;
+  }
+  nav {
+    gap: 0;
+  }
+  nav button {
+    padding: 0.6rem 0.45rem;
+  }
+}
+
+.pager {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.75rem;
+  font-size: 0.85rem;
+}

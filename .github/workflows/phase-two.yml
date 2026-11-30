@@ -1,0 +1,76 @@
+name: Phase 2 verification
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  phase-two:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    defaults:
+      run:
+        shell: bash
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: fixture
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 3s --health-timeout 3s --health-retries 20
+    env:
+      DATABASE_URL: postgres://postgres:fixture@127.0.0.1:5432/postgres
+      CC_x86_64_unknown_linux_musl: musl-gcc
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install guest build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y musl-tools
+          rustup toolchain install 1.99.0 --profile minimal --component rustfmt,clippy,llvm-tools-preview --target x86_64-unknown-linux-musl
+          rustup toolchain install nightly-2026-09-28 --profile minimal --component rust-src --target x86_64-unknown-linux-musl
+          linker="$RUNNER_TEMP/ald-bpf-linker.tar.zst"
+          curl --fail --location --retry 3 -o "$linker" https://github.com/aya-rs/bpf-linker/releases/download/v0.13.0/bpf-linker-x86_64-unknown-linux-musl.tar.zst
+          echo "0e9b2b30f68898177f1cb6f0ecbfa909a82479473a49a0ef66529fd088e3e410  $linker" | sha256sum -c -
+          tar --zstd -xf "$linker" -C "$HOME/.cargo/bin" bpf-linker
+          mkdir -p target/phase2
+      - name: Check control plane and Web fixture
+        run: |
+          for dir in trace control-plane; do
+            cargo fmt --manifest-path "$dir/Cargo.toml" --check
+            cargo clippy --locked --manifest-path "$dir/Cargo.toml" --all-targets -- -D warnings
+            cargo test --locked --manifest-path "$dir/Cargo.toml"
+            cargo build --locked --manifest-path "$dir/Cargo.toml"
+          done
+          cargo build --locked --bin ald-artifact --bin ald-fixture --target x86_64-unknown-linux-musl
+      - name: Check application-side HTTP/2 fixture and receipts
+        run: |
+          python3 -m venv "$RUNNER_TEMP/ald-venv"
+          "$RUNNER_TEMP/ald-venv/bin/pip" install 'httpx[http2]==0.28.1'
+          "$RUNNER_TEMP/ald-venv/bin/python" trace/tests/workload.py trace/target/debug/ald-trace target/phase2/events.jsonl | tee target/phase2/http.json
+      - name: Exercise kernel probes, member plans and control plane on Linux 6.6
+        run: |
+          tests/members/run.sh | tee target/phase2/members.log
+          tests/phase2/builtins.sh | tee target/phase2/builtins.log
+          tests/phase2/web-run.sh | tee target/phase2/web-live.log
+          python3 tests/phase2/web_truth.py target/phase2/web-live.log target/phase2/kernel-truth
+          tests/phase2/control_live.sh | tee target/phase2/control-live.log
+      - name: Run browser and authorization tests
+        run: |
+          npm ci --prefix dashboard
+          (cd dashboard && npm audit --json >../target/phase2/dashboard-audit.json && npm sbom --package-lock-only --sbom-format cyclonedx >../target/phase2/dashboard-sbom.json)
+          (cd dashboard && npx playwright install --with-deps chromium && npm test)
+          ALD_E2E_TRACE=target/phase2/kernel-truth/agent-timeline.jsonl ALD_E2E_TRUTH=target/phase2/kernel-truth/kernel-truth.json ALD_TEST_ARTIFACT_TOOL="$PWD/target/x86_64-unknown-linux-musl/debug/ald-artifact" ALD_TEST_ELF="$PWD/target/x86_64-unknown-linux-musl/debug/ald-fixture" python3 control-plane/test_api.py node --test dashboard/integration.cjs | tee target/phase2/browser.log
+      - name: Check Phase 2 dependency policy
+        run: |
+          cargo install --locked cargo-audit --version 0.22.2
+          cargo install --locked cargo-deny --version 0.22.2
+          cargo install --locked cargo-cyclonedx --version 0.5.10
+          scripts/release/supply-chain.sh phase-two
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: phase-two-evidence
+          path: |
+            target/phase2/
+            target/release-evidence/supply-chain*

@@ -2,6 +2,10 @@
 
 以 Rust、Aya 和 DWARF 診斷已執行的 Linux 程序。Phase 1 的支援基線是 little-endian x86-64、Linux 6.6、保留完整 DWARF 的單一 ELF。發布門檻與測量結果見[驗收紀錄](docs/phase-1-acceptance.md)，需求來源見 [PRD §9](PRD.md)。
 
+## Phase 2 開發版
+
+Phase 2 增加巢狀欄位擷取、Web 診斷探針、HTTP API 與 Dashboard。開啟 Dashboard 前先依控制面說明註冊身分、受核准程序、符號與來源。功能驗收、效能量測條件與發布狀態收錄於[Phase 2 稽核紀錄](docs/phase-2-acceptance.md)。[控制面與 Dashboard](control-plane/README.md) · [Web fixture 與內建探針](trace/README.md)
+
 ## 在本機驗證
 
 安裝 Docker、專案指定的 Rust 工具鏈、對應平台的 bpf-linker 0.13.0，然後執行下列指令。最後一項會啟動隔離的 x86-64 Linux 6.6 客體，在真實核心執行預編譯探針。

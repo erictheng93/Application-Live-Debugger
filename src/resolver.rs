@@ -35,11 +35,16 @@ pub enum ValueType {
     Unsigned,
     Bool,
     CString,
+    RustString,
+    SignedVec,
+    UnsignedVec,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Resolution {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub members: Option<MemberPlan>,
     pub value_type: ValueType,
     pub pc: u64,
     pub file_offset: u64,
@@ -49,6 +54,18 @@ pub struct Resolution {
     pub byte_width: u8,
     pub operand: Operand,
 }
+
+/// Offsets are relative to the current object. Each link reads one target pointer.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemberPlan {
+    pub links: Vec<u16>,
+    pub offset: u16,
+    pub data_offset: u16,
+    pub length_offset: u16,
+    pub capacity_offset: Option<u16>,
+}
+mod members;
 
 fn dwarf_err(_: g::Error) -> &'static str {
     "malformed_dwarf"
@@ -165,7 +182,7 @@ fn scalar_type<'a>(
         }
         ValueType::Signed => format!("i{}", width * 8),
         ValueType::Unsigned => format!("u{}", width * 8),
-        ValueType::CString => unreachable!(),
+        _ => unreachable!(),
     };
     Ok((type_name, width as u8, kind))
 }
@@ -813,6 +830,13 @@ impl Artifact<'_> {
         allow_string: bool,
         evidence: Option<&BuildEvidence>,
     ) -> Result<Resolution> {
+        let path: Vec<_> = variable.split('.').collect();
+        if path.len() > 4 {
+            return Err("path_too_deep");
+        }
+        if path.iter().any(|s| s.is_empty()) {
+            return Err("unsupported_location");
+        }
         let (canonical, approved_pc) = BuildEvidence::site(evidence, &self.id, function_name)?;
         let dwarf = g::Dwarf::load(|id: g::SectionId| {
             let data = match self.file.section_by_name(id.name()) {
@@ -911,6 +935,7 @@ impl Artifact<'_> {
             let return_offsets = self.return_offsets(body.start, Some(body.end))?;
             let (type_name, byte_width, value_type) = scalar_type(&dwarf, &unit, &function, false)?;
             return Ok(Resolution {
+                members: None,
                 return_offsets,
                 pc: body.start,
                 file_offset: self.instruction_offset(body.start)?,
@@ -984,7 +1009,7 @@ impl Artifact<'_> {
                     scopes.push((die.depth(), die.offset(), vec![]));
                 }
                 g::DW_TAG_variable | g::DW_TAG_formal_parameter
-                    if named(&dwarf, &unit, die, variable)?
+                    if named(&dwarf, &unit, die, path[0])?
                         && scopes.iter().all(|(_, _, rs)| !rs.is_empty()) =>
                 {
                     let chain = scopes.iter().map(|(_, o, rs)| (*o, rs.clone())).collect();
@@ -1061,9 +1086,12 @@ impl Artifact<'_> {
             if loc.is_none() && constant.is_none() {
                 return Err("optimized_out");
             }
-            let (type_name, byte_width, value_type) =
-                scalar_type(&dwarf, &unit, &die, allow_string)?;
+            let (type_name, byte_width, value_type, mut members, root_pointer) =
+                members::resolve(&dwarf, &unit, &die, &path[1..], allow_string, rust)?;
             let operand = if let Some(value) = constant {
+                if members.is_some() {
+                    return Err("unsupported_location");
+                }
                 if loc.is_some() {
                     return Err("ambiguous_location");
                 }
@@ -1094,7 +1122,7 @@ impl Artifact<'_> {
                         }
                     }
                 };
-                let bit = if value_type == ValueType::Bool {
+                let bit = if members.is_none() && value_type == ValueType::Bool {
                     boolean_bit(expr, unit.encoding())?
                 } else {
                     None
@@ -1119,7 +1147,17 @@ impl Artifact<'_> {
             {
                 return Ok(None);
             }
+            if let Some(plan) = &mut members {
+                match operand {
+                    Operand::Register(_) | Operand::RegisterValue { .. } if root_pointer => {
+                        plan.links.remove(0);
+                    }
+                    Operand::RegisterAddress { .. } => (),
+                    _ => return Err("unsupported_location"),
+                }
+            }
             Ok(Some(Resolution {
+                members,
                 return_offsets: Vec::new(),
                 pc,
                 file_offset: self.instruction_offset(pc)?,
@@ -1160,7 +1198,20 @@ impl Artifact<'_> {
             && unit.entry(chosen).map_err(dwarf_err)?.tag() == g::DW_TAG_formal_parameter
             && visible(pe)? == Some(chosen)
             && let Some(found) = evaluate(chosen, pe)?
-            && home_written(&insns, &states, body, pe, &found.operand, found.byte_width)
+            && (found.members.is_none()
+                || members::root_is_pointer(&unit, &unit.entry(chosen).map_err(dwarf_err)?)?)
+            && home_written(
+                &insns,
+                &states,
+                body,
+                pe,
+                &found.operand,
+                if found.members.is_some() {
+                    8
+                } else {
+                    found.byte_width
+                },
+            )
         {
             resolved = Some(found);
         }

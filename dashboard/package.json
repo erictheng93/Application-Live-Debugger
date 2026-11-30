@@ -1,0 +1,11 @@
+{
+  "name": "ald-dashboard-tests",
+  "private": true,
+  "scripts": {
+    "test": "node --test e2e.cjs"
+  },
+  "devDependencies": {
+    "playwright": "1.65.1"
+  },
+  "version": "0.1.0"
+}

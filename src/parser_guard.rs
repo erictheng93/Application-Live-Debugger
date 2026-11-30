@@ -32,7 +32,12 @@ struct Query {
     build_evidence: Option<BuildEvidence>,
 }
 
-pub fn resolve(target: &Target, field: &Field, public_string: bool) -> Result<Resolution> {
+pub fn resolve(
+    target: &Target,
+    field: &Field,
+    public_string: bool,
+    builtin: bool,
+) -> Result<Resolution> {
     // Enforce the trusted approval before invoking the untrusted-input worker.
     let returns = matches!(field.location, Location::FunctionReturn {});
     let (canonical, approved_pc) = BuildEvidence::site(
@@ -83,6 +88,16 @@ pub fn resolve(target: &Target, field: &Field, public_string: bool) -> Result<Re
     }
     target.revalidate()?;
     let artifact = Artifact::parse(target.artifact_bytes())?;
+    if builtin {
+        use object::{Object, ObjectSection};
+        let descriptor = artifact
+            .file
+            .section_by_name(".ald.adapter")
+            .and_then(|section| section.data().ok());
+        if descriptor != Some(include_bytes!("../trace/src/marker-schema.txt").as_slice()) {
+            return Err("version_mismatch");
+        }
+    }
     if artifact.instruction_offset(parsed.pc)? != parsed.file_offset || parsed.file_offset == 0 {
         return Err("invalid_pc");
     }
@@ -138,6 +153,8 @@ fn read_reply(child: &mut Child, timeout: Duration) -> Result<Resolution> {
         "optimized_out" => "optimized_out",
         "unsupported_location" => "unsupported_location",
         "unsupported_type" => "unsupported_type",
+        "pointer_cycle" => "pointer_cycle",
+        "path_too_deep" => "path_too_deep",
         "unavailable" => "unavailable",
         "invalid_pc" => "invalid_pc",
         "no_debug_info" => "no_debug_info",
@@ -168,6 +185,17 @@ fn validate(result: &Resolution, field: &Field, public_string: bool) -> Result<(
             result.type_name == format!("u{}", w * 8) || w == 8 && result.type_name == "usize"
         }
         ValueType::Bool => w == 1 && result.type_name == "bool",
+        ValueType::RustString => w == 1 && matches!(result.type_name.as_str(), "&str" | "String"),
+        ValueType::SignedVec | ValueType::UnsignedVec => {
+            let prefix = if result.value_type == ValueType::SignedVec {
+                'i'
+            } else {
+                'u'
+            };
+            w >= 2
+                && (result.type_name == format!("Vec<{prefix}{}>", w * 8)
+                    || w == 8 && result.type_name == format!("Vec<{prefix}size>"))
+        }
         ValueType::CString => {
             w == 8
                 && result.type_name == "c_string"
@@ -178,6 +206,35 @@ fn validate(result: &Resolution, field: &Field, public_string: bool) -> Result<(
                 )
         }
     };
+    let sequence = matches!(
+        result.value_type,
+        ValueType::RustString | ValueType::SignedVec | ValueType::UnsignedVec
+    );
+    if let Some(plan) = &result.members {
+        if returns
+            || result.value_type == ValueType::CString
+            || plan.links.len() > 3
+            || plan.capacity_offset.is_some() != (sequence && result.type_name != "&str")
+            || plan.capacity_offset.is_some_and(|c| {
+                c.abs_diff(plan.length_offset) < 8 || c.abs_diff(plan.data_offset) < 8
+            })
+            || !matches!(
+                result.operand,
+                Operand::Register(_)
+                    | Operand::RegisterValue { .. }
+                    | Operand::RegisterAddress { .. }
+            )
+            || if sequence {
+                plan.data_offset.abs_diff(plan.length_offset) < 8
+            } else {
+                plan.data_offset != 0 || plan.length_offset != 0
+            }
+        {
+            return Err("unsupported_location");
+        }
+    } else if sequence || field.variable.contains('.') {
+        return Err("unsupported_location");
+    }
     if !type_ok {
         return Err("unsupported_type");
     }
@@ -444,6 +501,7 @@ mod tests {
             let displacement = ((bits >> 16) % 160_001) as i64 - 80_000;
             let signed = bits & 4 != 0;
             let result = Resolution {
+                members: None,
                 value_type: if signed {
                     ValueType::Signed
                 } else {
@@ -477,6 +535,7 @@ mod tests {
             location: Location::FunctionEntry {},
         };
         let mut result = Resolution {
+            members: None,
             value_type: ValueType::Signed,
             pc: 1,
             file_offset: 1,

@@ -2,3 +2,5 @@
 /probe/target/
 __pycache__/
 .DS_Store
+/trace/target/
+/control-plane/target/

@@ -1,0 +1,25 @@
+[package]
+name = "ald-trace"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+axum = { version = "=0.8.9", features = ["http2"] }
+tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread", "sync", "time", "net"] }
+sqlx = { version = "=0.9.0", default-features = false, features = ["postgres", "runtime-tokio"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+tokio-rustls = { optional = true, version = "=0.26.6", default-features = false, features = ["ring"] }
+
+[features]
+default = ["tls"]
+tls = ["dep:tokio-rustls"]
+
+[profile.release]
+debug = 2
+strip = "none"
+
+[profile.release.package."*"]
+debug = false
