@@ -21,29 +21,50 @@ def restart(live):
     live.start_agent()
 
 
-def detached(live, sessions, reason):
-    for session in sessions:
-        report = live.wait(session)
-        assert report["reason"] == reason and report["probe_detached"], report
-        assert report["captured"] == report["dropped"] == 0, report
+def links():
+    return {l["id"] for l in json.loads(subprocess.check_output(["bpftool", "-j", "link", "show"]))}
+
+
+def detached(live, sessions, reason, captured=0, since=None):
+    pending = set(sessions)
+    while pending:
+        for session in list(pending):
+            report = live.cli("status", session)
+            if report["probe_detached"]:
+                assert report["reason"] == reason, report
+                assert report["captured"] == captured and report["dropped"] == 0, report
+                pending.discard(session)
+        if since is not None:
+            # NFR-02: detach within 1 s of the stop condition.
+            assert time.monotonic() - since <= 1, (reason, time.monotonic() - since)
+        elif pending:
+            time.sleep(0.02)
 
 
 with Limited(fixture="./protection-fixture", fields=[ENTRY]) as live:
     marker = live.root / "capture.disabled"
-    pair = [live.inspect(ENTRY), live.inspect(ENTRY)]
+    baseline = links()
+    pair = [live.inspect(ENTRY, 50), live.inspect(ENTRY, 50)]
     assert subprocess.run(["touch", marker], **unprivileged(ACTOR)).returncode != 0
+    # Sessions with hits stop too, not only idle ones.
+    assert live.hit(1) == "1,-49,-830"
+    time.sleep(0.5)
+    begin = time.monotonic()
     marker.touch()
-    detached(live, pair, "emergency_disabled")
+    detached(live, pair, "emergency_disabled", captured=1, since=begin)
+    print(f"Emergency switch detached sessions with hits in {time.monotonic() - begin:.3f}s")
+    assert links() == baseline
     live.cli("inspect", request=ENTRY, error="emergency_disabled")
     restart(live)
     live.cli("inspect", request=ENTRY, error="emergency_disabled")
     marker.unlink()
-    pair = [live.inspect(ENTRY), live.inspect(ENTRY)]
+    pair = [live.inspect(ENTRY, 50), live.inspect(ENTRY, 50)]
     time.sleep(0.7)
     assert all(live.cli("status", s)["status"] == "active" for s in pair)
     live.fixture.stdin.write(b"burn\n")
     live.fixture.stdin.flush()
     detached(live, pair, "performance_limit")
+    assert links() == baseline
     assert live.fixture.stdout.readline().strip() == b"done"
     live.cli("inspect", request=ENTRY, error="performance_limit")
     restart(live)

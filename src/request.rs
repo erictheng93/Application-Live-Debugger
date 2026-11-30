@@ -26,8 +26,10 @@ pub struct Inspect {
     variable: String,
     location: Location,
     #[serde(default = "default_duration")]
+    #[schemars(range(min = 1, max = 30))]
     duration_seconds: u8,
     #[serde(default = "default_budget")]
+    #[schemars(range(min = 1, max = 100))]
     max_events: u8,
 }
 
@@ -121,6 +123,16 @@ mod tests {
                 authorize(&serde_json::to_vec(&denied).unwrap(), &grants).is_err(),
                 "{key}"
             );
+        }
+    }
+
+    #[test]
+    fn schema_advertises_the_enforced_limits() {
+        let schema = serde_json::to_value(schemars::schema_for!(Inspect)).unwrap();
+        let props = &schema["properties"];
+        for (name, max) in [("duration_seconds", 30), ("max_events", 100)] {
+            assert_eq!(props[name]["minimum"], 1, "{name}");
+            assert_eq!(props[name]["maximum"], max, "{name}");
         }
     }
 }

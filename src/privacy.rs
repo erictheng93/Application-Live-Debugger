@@ -60,6 +60,74 @@ fn public_literal(text: &str, literals: &[&str]) -> bool {
         .any(|part| text.contains(part))
 }
 
+/// Default-deny check for policy field names (function or variable). Names are
+/// split into lowercase words at `_ : . - $`, digits and camelCase boundaries.
+/// Integers carry no content check, so the name is the only sensitivity signal.
+pub fn sensitive_name(name: &str) -> bool {
+    // Substrings that are sensitive wherever they appear.
+    const ANYWHERE: &[&str] = &[
+        "password",
+        "passwd",
+        "passphrase",
+        "secret",
+        "credential",
+        "token",
+        "apikey",
+        "privkey",
+        "cookie",
+        "authoriz",
+        "authent",
+        "cardnumber",
+        "creditcard",
+        "mnemonic",
+    ];
+    // Whole words only, so `spin`, `discard` or `keyboard` are not matched.
+    const WORDS: &[&str] = &[
+        "pass",
+        "pwd",
+        "pin",
+        "cvv",
+        "cvc",
+        "ssn",
+        "card",
+        "pan",
+        "iban",
+        "auth",
+        "session",
+        "sid",
+        "key",
+        "keys",
+        "private",
+        "otp",
+        "jwt",
+        "bearer",
+        "salt",
+        "seed",
+        "nonce",
+        "signature",
+        "cert",
+        "dob",
+    ];
+    let lower = name.to_ascii_lowercase();
+    if ANYWHERE.iter().any(|w| lower.contains(w)) {
+        return true;
+    }
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut previous_lower = false;
+    for c in name.chars() {
+        if !c.is_ascii_alphabetic() || (c.is_ascii_uppercase() && previous_lower) {
+            words.push(std::mem::take(&mut word));
+        }
+        previous_lower = c.is_ascii_lowercase();
+        if c.is_ascii_alphabetic() {
+            word.push(c.to_ascii_lowercase());
+        }
+    }
+    words.push(word);
+    words.iter().any(|w| WORDS.contains(&w.as_str()))
+}
+
 pub fn sanitize(field: FieldType<'_>, bytes: &[u8]) -> Sanitized {
     let value = match field {
         FieldType::Bool => match bytes {
@@ -162,5 +230,67 @@ mod tests {
         assert_eq!(sanitize(field(), b"CANARY\0"), Sanitized::Redacted);
         assert_eq!(sanitize(field(), &[b'x'; 256]), Sanitized::Truncated);
         assert_eq!(sanitize(field(), &[0xff, 0]), Sanitized::ReadFailed);
+    }
+
+    #[test]
+    fn sensitive_names_are_denied_by_word_or_substring() {
+        for name in [
+            "password",
+            "user_passwd",
+            "apiKey",
+            "api_key",
+            "private_key",
+            "session_id",
+            "sessionCookie",
+            "card_no",
+            "cardNumber",
+            "pin",
+            "user_pin",
+            "cvv2",
+            "ssn",
+            "auth_header",
+            "Authorization",
+            "jwt",
+            "refresh_token",
+            "client_secret",
+            "tls::cert",
+            "ald_fixture::verify_pin",
+            "$key",
+        ] {
+            assert!(sensitive_name(name), "{name}");
+        }
+        for name in [
+            "quantity",
+            "subtotal",
+            "sequence",
+            "state",
+            "value",
+            "$return",
+            "calculate_total",
+            "fixture_quantity",
+            "observe_i64",
+            "maybe_unwind",
+            "spin_count",
+            "discard",
+            "keyboard",
+            "author",
+            "passenger",
+            "pending",
+            "inner",
+            "outer",
+            "nested",
+            "scoped",
+            "frame_home",
+            "stack_plus",
+            "signed_constant",
+            "offset_value",
+            "split_value",
+            "location_fixture",
+            "ald_first_name",
+            "observe_text",
+            "observe_isize",
+        ] {
+            assert!(!sensitive_name(name), "{name}");
+        }
     }
 }

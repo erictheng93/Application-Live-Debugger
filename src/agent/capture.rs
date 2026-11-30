@@ -2,6 +2,7 @@ use super::{Audit, Result};
 use ald_probe::{Mode, Operand, Plan, Session};
 use application_live_debugger::{
     privacy::{FieldType, Sanitized, Width, sanitize},
+    protocol::wire_code,
     resolver::{Operand as Resolved, Resolution, ValueType},
     target::Target,
 };
@@ -49,6 +50,7 @@ pub(super) struct Live {
     pub actor: u32,
     pub pid: u32,
     pub cost: usize,
+    pub budget: usize,
     context: Value,
     type_name: String,
     report: Shared,
@@ -76,13 +78,16 @@ impl Live {
             "version": 1,
             "session_id": self.context["session_id"],
             "status": r.state,
-            "reason": r.reason,
+            "reason": r.reason.map(wire_code),
+            "application_id": self.context["application"],
+            "function": self.context["function"],
             "variable": self.context["variable"],
             "type": self.type_name,
             "build_id": self.context["build_id"],
             "location": self.context["location"],
             "events": r.events,
             "captured": r.captured,
+            "not_captured": not_captured(&r.events),
             "dropped": r.dropped,
             "probe_detached": r.detached,
         }))
@@ -112,6 +117,24 @@ impl Live {
         drop(r);
         self.snapshot()
     }
+}
+
+const NOT_CAPTURED: [&str; 4] = ["read_failed", "redacted", "truncated", "unmatched_return"];
+
+fn status_count(events: &[Value], status: &str) -> u64 {
+    events
+        .iter()
+        .filter(|e| e["result"]["status"] == status)
+        .count() as u64
+}
+
+/// Events that were delivered but carry no value, by event status (FR-109).
+fn not_captured(events: &[Value]) -> Value {
+    NOT_CAPTURED
+        .iter()
+        .map(|s| (s.to_string(), status_count(events, s).into()))
+        .collect::<serde_json::Map<_, _>>()
+        .into()
 }
 
 pub(super) fn start(job: Capture) -> Result<Live> {
@@ -157,15 +180,21 @@ pub(super) fn start(job: Capture) -> Result<Live> {
         mode,
     };
     let monitor = super::protection::Monitor::new(pid)?;
+    // The BPF deadline is computed inside attach, so it is never earlier than this + TTL.
+    let attach_began = Instant::now();
     let session = Session::attach(&job.object, job.target.executable(), plan, || {
         job.target.revalidate_for_attach().is_ok()
             && super::protection::admission(&job.protection_dir, &job.performance_trip).is_ok()
     });
-    super::protection::admission(&job.protection_dir, &job.performance_trip)?;
-    let session = session?;
+    let mut session = session?;
     let started = Instant::now();
-    job.target.revalidate()?;
-    let (wake, cancel) = UnixStream::pair().map_err(|_| "worker_failed")?;
+    let ready = super::protection::admission(&job.protection_dir, &job.performance_trip)
+        .and_then(|()| job.target.revalidate())
+        .and_then(|()| UnixStream::pair().map_err(|_| "worker_failed"));
+    let (wake, cancel) = match ready {
+        Ok(pair) => pair,
+        Err(code) => return Err(session.stop().map_or("detach_failed", |()| code)),
+    };
     let report = Arc::new((
         Mutex::new(Report {
             state: "active",
@@ -182,20 +211,26 @@ pub(super) fn start(job: Capture) -> Result<Live> {
         Condvar::new(),
     ));
     let shared = report.clone();
-    let (actor, cost, context, type_name) = (
+    let (actor, cost, budget, context, type_name) = (
         job.actor,
         job.cost,
+        usize::from(job.events),
         job.context.clone(),
         spec.type_name.clone(),
     );
+    let clock = Clock {
+        attach_began,
+        started,
+    };
     thread::Builder::new()
         .name("ald-capture".into())
-        .spawn(move || run(job, session, shared, started, cancel, monitor))
+        .spawn(move || run(job, session, shared, clock, cancel, monitor))
         .map_err(|_| "worker_failed")?;
     Ok(Live {
         actor,
         pid,
         cost,
+        budget,
         context,
         type_name,
         report,
@@ -244,6 +279,8 @@ fn drain(session: &mut Session, job: &Capture, report: &Shared) -> Result<()> {
         events.push(json!({
             "session_id": job.id,
             "build_id": job.context["build_id"],
+            "application_id": job.context["application"],
+            "function": job.context["function"],
             "location": job.context["location"],
             "type": job.resolution.type_name,
             "timestamp_ns": raw.timestamp_ns,
@@ -263,33 +300,49 @@ fn drain(session: &mut Session, job: &Capture, report: &Shared) -> Result<()> {
         return Err("invalid_event");
     }
     r.events.extend(events);
-    r.captured = r.events.len() as u64;
+    r.captured = status_count(&r.events, "captured");
     r.dropped = drops;
     r.last_poll = Instant::now();
     Ok(())
+}
+
+struct Clock {
+    attach_began: Instant,
+    started: Instant,
+}
+
+/// Drops seen once the BPF deadline may have passed can be post-expiry hits, so
+/// they end the session as expired, not ring pressure. Either way `dropped` shows them.
+fn drop_outcome(clock: &Clock, ttl: Duration) -> (&'static str, &'static str) {
+    if clock.attach_began.elapsed() >= ttl {
+        ("expired", "ttl")
+    } else {
+        ("completed", "ring_pressure")
+    }
 }
 
 fn run(
     job: Capture,
     mut session: Session,
     report: Shared,
-    started: Instant,
+    clock: Clock,
     cancel: UnixStream,
     mut monitor: super::protection::Monitor,
 ) {
+    let (started, ttl) = (clock.started, Duration::from_secs(job.seconds.into()));
     let finish = (|| -> Result<(&'static str, &'static str)> {
         loop {
             if report.0.lock().map_err(|_| "worker_failed")?.cancel {
                 return Ok(("cancelled", "cancelled"));
             }
-            if started.elapsed() >= Duration::from_secs(job.seconds.into()) {
+            if started.elapsed() >= ttl {
                 return Ok(("expired", "ttl"));
             }
             monitor.check(&job.protection_dir, job.cpu_limit, &job.performance_trip)?;
             drain(&mut session, &job, &report)?;
             let (attempts, drops) = session.counts()?;
             if drops > 0 {
-                return Ok(("completed", "ring_pressure"));
+                return Ok(drop_outcome(&clock, ttl));
             }
             if attempts >= job.events.into() {
                 return Ok(("completed", "event_budget"));
@@ -306,8 +359,7 @@ fn run(
                     revents: 0,
                 },
             ];
-            let remaining =
-                Duration::from_secs(job.seconds.into()).saturating_sub(started.elapsed());
+            let remaining = ttl.saturating_sub(started.elapsed());
             let timeout = remaining.as_millis().min(250) as i32;
             // SAFETY: both descriptors and the two-entry array live throughout poll.
             let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout) };
@@ -349,7 +401,8 @@ fn run(
         json!({
             "action": if reason == "cancelled" { "cancel" } else { "stop" },
             "approval": job.context, "status": state, "reason": reason,
-            "captured": r.captured, "dropped": r.dropped, "probe_detached": detached,
+            "captured": r.captured, "not_captured": not_captured(&r.events),
+            "dropped": r.dropped, "probe_detached": detached,
         })
     };
     if job.audit.record(job.actor, record).is_err() {
@@ -362,5 +415,50 @@ fn run(
         r.finished = Some(Instant::now());
         r.wake.take();
         report.1.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_captured_events_count_as_captured() {
+        let events: Vec<Value> = [
+            "captured",
+            "redacted",
+            "read_failed",
+            "captured",
+            "unmatched_return",
+        ]
+        .iter()
+        .map(|s| json!({"result": {"status": s}}))
+        .collect();
+        assert_eq!(status_count(&events, "captured"), 2);
+        assert_eq!(
+            not_captured(&events),
+            json!({"read_failed":1,"redacted":1,"truncated":0,"unmatched_return":1})
+        );
+    }
+
+    #[test]
+    fn drops_after_the_possible_bpf_deadline_are_expiry() {
+        let now = Instant::now();
+        let clock = Clock {
+            attach_began: now,
+            started: now,
+        };
+        assert_eq!(
+            drop_outcome(&clock, Duration::from_secs(30)),
+            ("completed", "ring_pressure")
+        );
+        let old = Clock {
+            attach_began: now - Duration::from_secs(31),
+            started: now - Duration::from_secs(29),
+        };
+        assert_eq!(
+            drop_outcome(&old, Duration::from_secs(30)),
+            ("expired", "ttl")
+        );
     }
 }

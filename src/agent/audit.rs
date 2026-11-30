@@ -18,7 +18,9 @@ const ROTATE_BYTES: u64 = 4 * 1024 * 1024;
 const CLOSE_RECORD_BYTES: u64 = 4096;
 const CLOSE_RESERVE: u64 = MAX_SESSIONS as u64 * CLOSE_RECORD_BYTES;
 const ACK_TIMEOUT: Duration = Duration::from_secs(1);
-type Counts = BTreeMap<(u32, &'static str), u64>;
+// (actor, operation, reason). Session ids are not keys: clients choose them, so
+// the map would no longer be bounded by policy actors x static codes.
+type Counts = BTreeMap<(u32, &'static str, &'static str), u64>;
 type Receipt = mpsc::Sender<Result<()>>;
 
 pub(super) struct Audit {
@@ -56,8 +58,8 @@ impl Audit {
                     if counts.is_empty() {
                         continue;
                     }
-                    let rows: Vec<_> = counts.iter().map(|((actor, reason), count)| {
-                        json!({"actor":actor, "result":reason, "count":count})
+                    let rows: Vec<_> = counts.iter().map(|((actor, operation, reason), count)| {
+                        json!({"actor":actor, "operation":operation, "result":reason, "count":count})
                     }).collect();
                     if append(
                         &dir,
@@ -91,10 +93,10 @@ impl Audit {
         recv.recv_timeout(ACK_TIMEOUT).map_err(|_| "audit_failed")?
     }
 
-    // Only configured actor UIDs and static agent error codes reach this map.
-    pub fn denied(&self, actor: u32, reason: &'static str) {
+    // Only configured actor UIDs, static operation names and agent codes reach this map.
+    pub fn denied(&self, actor: u32, operation: &'static str, reason: &'static str) {
         if let Ok(mut map) = self.denials.lock() {
-            let n = map.entry((actor, reason)).or_default();
+            let n = map.entry((actor, operation, reason)).or_default();
             *n = n.saturating_add(1);
         }
     }
@@ -106,10 +108,11 @@ fn append(dir: &Path, name: &str, record: Value) -> Result<()> {
         .duration_since(UNIX_EPOCH)
         .map_err(|_| "audit_failed")?
         .as_secs();
+    // One final record per session may use the reserve: stop, cancel or failed attach.
     let closing = matches!(
         record.pointer("/detail/action").and_then(Value::as_str),
         Some("stop" | "cancel")
-    );
+    ) || record.pointer("/detail/stage").and_then(Value::as_str) == Some("failed");
     let mut row = serde_json::to_vec(&json!({"time":timestamp,"record":record}))
         .map_err(|_| "audit_failed")?;
     row.push(b'\n');
@@ -174,8 +177,11 @@ mod tests {
         thread::scope(|scope| {
             let admission = scope.spawn(|| audit.record(7, json!({"action":"attach"})));
             let (_, receipt) = rows.recv_timeout(ACK_TIMEOUT).unwrap();
-            audit.denied(8, "unauthorized");
-            assert_eq!(audit.denials.lock().unwrap()[&(8, "unauthorized")], 1);
+            audit.denied(8, "status", "unauthorized");
+            assert_eq!(
+                audit.denials.lock().unwrap()[&(8, "status", "unauthorized")],
+                1
+            );
             receipt.send(Ok(())).unwrap();
             assert_eq!(admission.join().unwrap(), Ok(()));
         });

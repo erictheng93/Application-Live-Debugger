@@ -1,6 +1,7 @@
 use application_live_debugger::{
     artifact::MAX_ELF_BYTES,
-    protocol::{Command, Request, Response, read_frame, write_frame},
+    privacy::sensitive_name,
+    protocol::{Command, Reply, Request, Response, read_frame, wire_code, write_frame},
     request::{Field, Location},
     resolver::Resolution,
     target::{Approval, Target},
@@ -26,6 +27,10 @@ pub(crate) mod watchdog;
 use capture::{Live, start};
 
 const MAX_SESSIONS: usize = 128;
+// §7.1 allows 100 events per second per process. A session may spend its whole
+// budget within one second, so the budgets of concurrent sessions on one PID
+// must sum to at most this value.
+const PROCESS_EVENTS: usize = 100;
 type Result<T> = std::result::Result<T, &'static str>;
 
 #[derive(Deserialize)]
@@ -47,7 +52,31 @@ struct Application {
     #[serde(default = "cpu_default")]
     max_target_cpu_percent: u16,
     #[serde(default)]
-    public_strings: HashMap<String, Vec<String>>,
+    public_strings: Vec<PublicStrings>,
+    /// Reference to the operator's approval record, copied into every audit row.
+    #[serde(default)]
+    approval_ref: Option<String>,
+}
+/// Public C-string literals for exactly one approved field.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublicStrings {
+    function: String,
+    variable: String,
+    location: Location,
+    literals: Vec<String>,
+}
+impl PublicStrings {
+    fn covers(&self, field: &Field) -> bool {
+        self.function == field.function
+            && self.variable == field.variable
+            && self.location == field.location
+    }
+    fn covers_same(&self, other: &Self) -> bool {
+        self.function == other.function
+            && self.variable == other.variable
+            && self.location == other.location
+    }
 }
 fn cpu_default() -> u16 {
     95
@@ -110,7 +139,8 @@ fn protected(path: &Path, limit: usize) -> Result<Vec<u8>> {
 #[derive(Default)]
 struct Registry {
     live: HashMap<u64, Arc<Live>>,
-    pending: HashMap<u64, (u32, usize)>,
+    // session id -> (pid, probe cost, event budget)
+    pending: HashMap<u64, (u32, usize, usize)>,
 }
 
 struct Sessions {
@@ -142,33 +172,47 @@ impl Sessions {
         {
             let mut entries = self.entries.lock().map_err(|_| "agent_failed")?;
             entries.live.retain(|_, live| !live.stale());
-            let active: usize = entries
+            let (mut cost, mut budget) = (job.cost, usize::from(job.events));
+            for (p, c, b) in entries
                 .live
                 .values()
-                .filter(|s| s.pid == pid && s.active())
-                .map(|s| s.cost)
-                .sum();
-            let reserved: usize = entries
-                .pending
-                .values()
-                .filter(|(p, _)| *p == pid)
-                .map(|(_, cost)| *cost)
-                .sum();
-            if active + reserved + job.cost > 5
+                .filter(|s| s.active())
+                .map(|s| (s.pid, s.cost, s.budget))
+                .chain(entries.pending.values().copied())
+            {
+                if p == pid {
+                    cost += c;
+                    budget += b;
+                }
+            }
+            if cost > 5
+                || budget > PROCESS_EVENTS
                 || entries.live.len() + entries.pending.len() >= MAX_SESSIONS
             {
                 return Err("quota_exceeded");
             }
-            entries.pending.insert(id, (pid, job.cost));
+            entries
+                .pending
+                .insert(id, (pid, job.cost, usize::from(job.events)));
         }
         // Reserve before persisting permission. A slow disk holds only this admission.
+        let (actor, context) = (job.actor, job.context.clone());
         let result = self
             .audit
             .record(
-                job.actor,
-                json!({"action":"attach","stage":"requested","approval":job.context}),
+                actor,
+                json!({"action":"attach","stage":"validated","approval":context}),
             )
-            .and_then(|()| start(job))
+            .and_then(|()| {
+                start(job).inspect_err(|&code| {
+                    // Close the validated record. A failure here changes nothing: no session exists.
+                    let _ = self.audit.record(
+                        actor,
+                        json!({"action":"attach","stage":"failed","reason":code,
+                               "probe_detached":code != "detach_failed","approval":context}),
+                    );
+                })
+            })
             .map(Arc::new);
         let mut entries = self.entries.lock().map_err(|_| "agent_failed")?;
         entries.pending.remove(&id);
@@ -179,6 +223,13 @@ impl Sessions {
     }
 
     fn dispatch(&self, state: &Mutex<State>, actor: u32, command: Command) -> Result<Value> {
+        let operation = match &command {
+            Command::Register { .. } => "register",
+            Command::Resolve(_) => "resolve",
+            Command::Inspect(_) => "inspect",
+            Command::Status(_) => "status",
+            Command::Cancel(_) => "cancel",
+        };
         let result = (|| match command {
             Command::Status(id) => self.owned(actor, id.session_id)?.snapshot(),
             Command::Cancel(id) => self.owned(actor, id.session_id)?.cancel(),
@@ -190,10 +241,13 @@ impl Sessions {
                 match prepared {
                     Prepared::Reply(value) => Ok(value),
                     Prepared::Register(application_id, target) => {
+                        let approval = target.approval();
                         self.audit.record(
                             actor,
                             json!({"action":"register","application":application_id,
-                            "build_id":target.approval().artifact.build_id}),
+                            "pid":approval.pid,"start_time_ticks":approval.start_time_ticks,
+                            "boot_id":approval.boot_id,"target_uid":approval.uid,
+                            "build_id":approval.artifact.build_id,"sha256":approval.artifact.sha256}),
                         )?;
                         target.revalidate()?;
                         state
@@ -209,7 +263,7 @@ impl Sessions {
             }
         })();
         if let Err(reason) = result {
-            self.audit.denied(actor, reason);
+            self.audit.denied(actor, operation, reason);
         }
         result
     }
@@ -271,7 +325,7 @@ impl State {
                     protection::admission(&self.protection_dir, &performance_trip)?;
                 }
                 target.revalidate()?;
-                let public_strings = app.public_strings.get(&grant.field.variable);
+                let public_strings = app.public_strings.iter().find(|p| p.covers(grant.field));
                 let resolved = match self.resolutions.entry(grant.field.clone()) {
                     std::collections::hash_map::Entry::Occupied(entry) => entry.get().clone(),
                     std::collections::hash_map::Entry::Vacant(entry) => entry
@@ -294,7 +348,13 @@ impl State {
                 };
                 let id = self.next_id;
                 self.next_id = self.next_id.checked_add(1).ok_or("quota_exceeded")?;
-                let context = json!({"session_id":id,"application":app.application_id,"pid":app.approval.pid,"target_uid":app.approval.uid,"build_id":app.approval.artifact.build_id,"function":grant.field.function,"variable":grant.field.variable,"location":grant.field.location,"actor":actor,"policy":self.policy.policy_id});
+                let approval = &app.approval;
+                let context = json!({"session_id":id,"application":app.application_id,
+                    "approval_ref":app.approval_ref,"pid":approval.pid,"start_time_ticks":approval.start_time_ticks,
+                    "boot_id":approval.boot_id,"target_uid":approval.uid,"build_id":approval.artifact.build_id,
+                    "sha256":approval.artifact.sha256,"function":grant.field.function,"variable":grant.field.variable,
+                    "location":grant.field.location,"duration_seconds":grant.duration_seconds,
+                    "max_events":grant.max_events,"actor":actor,"policy":self.policy.policy_id});
                 Ok(Prepared::Attach(Box::new(capture::Capture {
                     id,
                     actor,
@@ -310,12 +370,65 @@ impl State {
                     performance_trip,
                     protection_dir: self.protection_dir.clone(),
                     returns: cost == 2,
-                    public_strings: public_strings.cloned().unwrap_or_default(),
+                    public_strings: public_strings
+                        .map(|p| p.literals.clone())
+                        .unwrap_or_default(),
                     audit: self.audit.clone(),
                 })))
             }
         }
     }
+}
+
+fn validate_policy(policy: &Policy) -> Result<()> {
+    if policy.version != 1 || !valid_id(&policy.policy_id) || policy.applications.len() > 32 {
+        return Err("invalid_policy");
+    }
+    let mut seen = std::collections::HashSet::new();
+    for app in &policy.applications {
+        if !valid_id(&app.application_id)
+            || !seen.insert(&app.application_id)
+            || app.fields.len() > 128
+            || !(1..=100).contains(&app.sample_percent)
+            || app.max_target_cpu_percent == 0
+            || app.approval_ref.as_deref().is_some_and(|r| !valid_id(r))
+            || app.public_strings.iter().any(|p| {
+                p.literals.len() > 32
+                    || app.fields.iter().filter(|f| p.covers(f)).count() != 1
+                    || app
+                        .public_strings
+                        .iter()
+                        .filter(|q| q.covers_same(p))
+                        .count()
+                        != 1
+            })
+        {
+            return Err("invalid_policy");
+        }
+        for f in &app.fields {
+            if f.application_id != app.application_id
+                || !valid_id(&f.variable)
+                || !valid_id(&f.function)
+                || sensitive_name(&f.variable)
+                || sensitive_name(&f.function)
+            {
+                return Err("invalid_policy");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A panic can leave a session report or the registry half-updated behind a
+/// poisoned lock that still holds quota. Abort instead: the kernel then releases
+/// every probe (links and maps are FD-owned, never pinned) and the exit is visible.
+fn abort_on_panic() {
+    std::panic::set_hook(Box::new(|info| {
+        let at = info.location().map(|l| (l.file(), l.line()));
+        // Never print the payload: it may format captured data.
+        eprintln!("agent_failed: panic at {at:?}");
+        std::process::abort();
+    }));
 }
 
 pub async fn run() -> Result<()> {
@@ -329,6 +442,7 @@ pub async fn run() -> Result<()> {
         return Err("usage: ald-agent POLICY BPF_OBJECT RUNTIME_DIRECTORY");
     }
     ald_probe::verify_kernel()?;
+    abort_on_panic();
     if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0) } != 0 {
         return Err("privacy_unavailable");
     }
@@ -341,39 +455,7 @@ pub async fn run() -> Result<()> {
     }
     let policy: Policy = serde_json::from_slice(&protected(Path::new(&args[0]), 1024 * 1024)?)
         .map_err(|_| "invalid_policy")?;
-    if policy.version != 1 || !valid_id(&policy.policy_id) || policy.applications.len() > 32 {
-        return Err("invalid_policy");
-    }
-    let mut seen = std::collections::HashSet::new();
-    for app in &policy.applications {
-        if !valid_id(&app.application_id)
-            || !seen.insert(&app.application_id)
-            || app.fields.len() > 128
-            || !(1..=100).contains(&app.sample_percent)
-            || app.max_target_cpu_percent == 0
-        {
-            return Err("invalid_policy");
-        }
-        for f in &app.fields {
-            let name = f.variable.to_ascii_lowercase();
-            if f.application_id != app.application_id
-                || !valid_id(&f.variable)
-                || !valid_id(&f.function)
-                || [
-                    "password",
-                    "secret",
-                    "credential",
-                    "token",
-                    "private_key",
-                    "api_key",
-                ]
-                .iter()
-                .any(|w| name.contains(w))
-            {
-                return Err("invalid_policy");
-            }
-        }
-    }
+    validate_policy(&policy)?;
     let object = Arc::new(protected(
         Path::new(&args[1]),
         MAX_ELF_BYTES.min(8 * 1024 * 1024),
@@ -431,14 +513,29 @@ pub async fn run() -> Result<()> {
     let readers = Arc::new(tokio::sync::Semaphore::new(16));
     let operations = Arc::new(tokio::sync::Semaphore::new(16));
     let controls = Arc::new(tokio::sync::Semaphore::new(16));
+    let mut accept_errors = 0u32;
     loop {
-        let (mut socket, _) = listener.accept().await.map_err(|_| "accept_failed")?;
+        let mut socket = match listener.accept().await {
+            Ok((socket, _)) => {
+                accept_errors = 0;
+                socket
+            }
+            // EMFILE, ENFILE, ENOMEM, ECONNABORTED: back off; live sessions keep running.
+            // Exit only if accept never recovers (about 10 s), so a supervisor can restart.
+            Err(_) if accept_errors < 200 => {
+                accept_errors += 1;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+            Err(_) => return Err("accept_failed"),
+        };
         let Ok(peer) = socket.peer_cred() else {
             continue;
         };
         let actor = peer.uid();
         if !actors.contains(&actor) {
-            let _ = write_frame(&mut socket, &Response::Error("unauthorized".into()), 512).await;
+            let reply = Reply::new(Response::Error("unauthorized".into()));
+            let _ = write_frame(&mut socket, &reply, 512).await;
             continue;
         }
         let Ok(reader) = readers.clone().try_acquire_owned() else {
@@ -456,9 +553,9 @@ pub async fn run() -> Result<()> {
             .await;
             drop(reader);
             let mut response_slot = None;
-            let result = match request {
-                Ok(Ok(request)) if request.version == 1 => {
-                    let slots = match &request.command {
+            let result = match request.map(|r| r.and_then(Request::accept)) {
+                Ok(Ok(command)) => {
+                    let slots = match &command {
                         Command::Status(_) | Command::Cancel(_) => controls,
                         _ => operations,
                     };
@@ -466,7 +563,7 @@ pub async fn run() -> Result<()> {
                         Ok(permit) => {
                             response_slot = Some(permit);
                             tokio::task::spawn_blocking(move || {
-                                sessions.dispatch(&state, actor, request.command)
+                                sessions.dispatch(&state, actor, command)
                             })
                             .await
                             .unwrap_or(Err("agent_failed"))
@@ -474,18 +571,111 @@ pub async fn run() -> Result<()> {
                         Err(_) => Err("quota_exceeded"),
                     }
                 }
+                Ok(Err("version_mismatch")) => Err("version_mismatch"),
                 _ => Err("invalid_request"),
             };
             let response = match result {
                 Ok(v) => Response::Ok(v),
-                Err(code) => Response::Error(code.into()),
+                Err(code) => Response::Error(wire_code(code).into()),
             };
             let _ = tokio::time::timeout(
                 Duration::from_secs(2),
-                write_frame(&mut socket, &response, 512 * 1024),
+                write_frame(&mut socket, &Reply::new(response), 512 * 1024),
             )
             .await;
             drop(response_slot);
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn field(function: &str, variable: &str) -> Value {
+        json!({"application_id":"a","function":function,"variable":variable,
+               "location":{"kind":"function_entry"}})
+    }
+
+    fn policy(extra: Value) -> Result<Policy> {
+        let mut app = json!({"application_id":"a","actor_uid":1000,
+            "approval":{"boot_id":"b","pid":2,"uid":1001,"start_time_ticks":3,
+                        "artifact":{"build_id":"i","sha256":"s"}},
+            "fields":[field("observe_text","value"), field("observe_other","value")]});
+        for (k, v) in extra.as_object().unwrap() {
+            app[k] = v.clone();
+        }
+        let policy: Policy =
+            serde_json::from_value(json!({"version":1,"policy_id":"p","applications":[app]}))
+                .map_err(|_| "invalid_policy")?;
+        validate_policy(&policy).map(|()| policy)
+    }
+
+    #[test]
+    fn public_strings_apply_to_one_approved_field_only() {
+        let scoped = json!({"function":"observe_text","variable":"value",
+                            "location":{"kind":"function_entry"},"literals":["ready"]});
+        let loaded = policy(json!({"public_strings":[scoped.clone()]})).unwrap();
+        let app = &loaded.applications[0];
+        let matches: Vec<_> = app
+            .fields
+            .iter()
+            .filter(|f| app.public_strings.iter().any(|p| p.covers(f)))
+            .map(|f| f.function.as_str())
+            .collect();
+        assert_eq!(matches, ["observe_text"]);
+        // The former variable-keyed map granted every field named `value`; it is refused.
+        assert!(policy(json!({"public_strings":{"value":["ready"]}})).is_err());
+        let mut unapproved = scoped.clone();
+        unapproved["function"] = json!("observe_missing");
+        assert!(policy(json!({"public_strings":[unapproved]})).is_err());
+        assert!(policy(json!({"public_strings":[scoped.clone(), scoped]})).is_err());
+    }
+
+    #[test]
+    fn sensitive_names_and_bad_approval_refs_fail_policy_load() {
+        assert!(policy(json!({"approval_ref":"CHG-1234"})).is_ok());
+        assert!(policy(json!({"approval_ref":"no spaces"})).is_err());
+        for (function, variable) in [
+            ("observe_text", "session_token"),
+            ("verify_pin", "value"),
+            ("observe_text", "cardNumber"),
+            ("load", "private_key"),
+        ] {
+            assert!(
+                policy(json!({"fields":[field(function, variable)]})).is_err(),
+                "{function}.{variable}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_panic_aborts_the_agent_without_printing_its_payload() {
+        if std::env::var_os("ALD_PANIC_CHILD").is_some() {
+            abort_on_panic();
+            let report = Arc::new(Mutex::new(()));
+            let held = report.clone();
+            let _ = std::thread::spawn(move || {
+                let _guard = held.lock();
+                panic!("test-private-field-canary-810f30");
+            })
+            .join();
+            // Reached only if the hook did not abort: the lock is now poisoned.
+            std::process::exit(if report.is_poisoned() { 3 } else { 4 });
+        }
+        use std::os::unix::process::ExitStatusExt;
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "agent::tests::a_panic_aborts_the_agent_without_printing_its_payload",
+                "--nocapture",
+            ])
+            .env("ALD_PANIC_CHILD", "1")
+            .output()
+            .unwrap();
+        assert_eq!(child.status.signal(), Some(libc::SIGABRT), "{child:?}");
+        let stderr = String::from_utf8_lossy(&child.stderr);
+        assert!(stderr.contains("agent_failed: panic"), "{stderr}");
+        assert!(!stderr.contains("canary"), "{stderr}");
     }
 }

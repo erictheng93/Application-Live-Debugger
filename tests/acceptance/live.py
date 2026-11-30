@@ -26,7 +26,7 @@ class Live:
         self.sample = sample
         self.binary = fixture
         self.fields = [ENTRY, LOCAL, RETURN] if fields is None else fields
-        self.public_strings = {} if public_strings is None else public_strings
+        self.public_strings = [] if public_strings is None else public_strings
 
     def __enter__(self):
         self.tmp = tempfile.TemporaryDirectory(dir="/run")

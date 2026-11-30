@@ -3,41 +3,66 @@ use application_live_debugger::{
     protocol::{Command, SessionId, call},
     request::Inspect,
 };
-use rmcp::{ErrorData, ServiceExt, handler::server::wrapper::Parameters, tool, tool_router};
+use rmcp::{
+    ErrorData, ServiceExt, handler::server::wrapper::Parameters, model::CallToolResult, tool,
+    tool_router,
+};
 
 #[derive(Clone)]
 struct Debugger;
 
-async fn invoke(command: Command) -> Result<String, ErrorData> {
-    call(command)
-        .await
-        .map(|v| v.to_string())
-        .map_err(|reason| ErrorData::internal_error(reason, None))
+// Agent refusals are tool results the model can act on, not JSON-RPC faults.
+async fn invoke(command: Command) -> Result<CallToolResult, ErrorData> {
+    Ok(match call(command).await {
+        Ok(value) => CallToolResult::structured(value),
+        Err(code) => CallToolResult::structured_error(serde_json::json!({
+            "status": "error",
+            "error": code,
+        })),
+    })
 }
 
 #[tool_router]
 impl Debugger {
+    // Read-only diagnosis, but attaching a probe is an authorized side effect (PRD §4.2).
     #[tool(
-        description = "Attach a time-limited diagnostic probe to an approved application field. Returns a session ID."
+        description = "Attach a time-limited diagnostic probe to an approved application field. Returns a session ID.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
     )]
     async fn inspect_variable(
         &self,
         Parameters(request): Parameters<Inspect>,
-    ) -> Result<String, ErrorData> {
+    ) -> Result<CallToolResult, ErrorData> {
         invoke(Command::Inspect(request)).await
     }
-    #[tool(description = "Read the session state, sanitized events and drop counts.")]
+    #[tool(
+        description = "Read the session state, sanitized events and drop counts.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
     async fn session_status(
         &self,
         Parameters(request): Parameters<SessionId>,
-    ) -> Result<String, ErrorData> {
+    ) -> Result<CallToolResult, ErrorData> {
         invoke(Command::Status(request)).await
     }
-    #[tool(description = "Cancel the diagnostic session and detach its probe.")]
+    #[tool(
+        description = "Cancel the diagnostic session and detach its probe.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
     async fn cancel_session(
         &self,
         Parameters(request): Parameters<SessionId>,
-    ) -> Result<String, ErrorData> {
+    ) -> Result<CallToolResult, ErrorData> {
         invoke(Command::Cancel(request)).await
     }
 }
@@ -77,4 +102,43 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .waiting()
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tools_advertise_limits_and_side_effects() {
+        let tools: std::collections::HashMap<_, _> = Debugger::tool_router()
+            .list_all()
+            .into_iter()
+            .map(|t| (t.name.to_string(), t))
+            .collect();
+        let inspect = &tools["inspect_variable"];
+        let props = &inspect.input_schema["properties"];
+        assert_eq!(props["duration_seconds"]["maximum"], 30);
+        assert_eq!(props["max_events"]["maximum"], 100);
+        let hints = |name: &str| {
+            let a = tools[name].annotations.clone().unwrap();
+            (a.read_only_hint, a.idempotent_hint)
+        };
+        assert_eq!(hints("inspect_variable"), (Some(false), Some(false)));
+        assert_eq!(hints("session_status").0, Some(true));
+        assert_eq!(hints("cancel_session"), (Some(false), Some(true)));
+    }
+
+    #[tokio::test]
+    async fn agent_errors_are_structured_tool_results() {
+        // SAFETY: single-threaded test runtime; no other thread reads the environment.
+        unsafe { std::env::set_var("ALD_SOCKET", "/nonexistent/ald.sock") };
+        let result = invoke(Command::Status(SessionId { session_id: 1 }))
+            .await
+            .unwrap();
+        assert_eq!(result.is_error, Some(true));
+        assert_eq!(
+            result.structured_content,
+            Some(serde_json::json!({"status":"error","error":"agent_unavailable"}))
+        );
+    }
 }

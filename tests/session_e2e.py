@@ -9,7 +9,48 @@ import signal
 import subprocess
 import time
 
-from live import ACTOR, CANARY, ENTRY, LOCAL, RETURN, Live, unprivileged
+from live import ACTOR, CANARY, ENTRY, LOCAL, RETURN, Live as BaseLive, unprivileged
+
+
+class Live(BaseLive):
+    """Keep agent stderr so the canary scan covers it."""
+
+    def start_agent(self):
+        self.agent_log = self.root / "agent.stderr"
+        with self.agent_log.open("ab") as log:
+            self.agent = subprocess.Popen(
+                ["./ald-agent", self.policy, "./ald-ebpf", self.root],
+                env=self.env,
+                stderr=log,
+            )
+        deadline = time.monotonic() + 10
+        while not (self.root / "agent.sock").is_socket():
+            if self.agent.poll() is not None or time.monotonic() > deadline:
+                raise RuntimeError("agent startup failed")
+            time.sleep(0.02)
+        self.cli("register", "fixture")
+
+    def __exit__(self, *args):
+        log = getattr(self, "agent_log", None)
+        if log is not None and log.exists():
+            assert CANARY.encode() not in log.read_bytes(), "agent stderr disclosed canary"
+        super().__exit__(*args)
+
+
+def raw_request(live, version):
+    """Speak the wire protocol directly as the actor and return the agent's reply."""
+    script = (
+        "import json,socket,struct,sys;s=socket.socket(socket.AF_UNIX);s.connect(sys.argv[1]);"
+        "b=json.dumps({'version':int(sys.argv[2]),'command':{'operation':'status',"
+        "'arguments':{'session_id':1}}}).encode();s.sendall(struct.pack('>I',len(b))+b);"
+        "n=struct.unpack('>I',s.recv(4,socket.MSG_WAITALL))[0];"
+        "print(s.recv(n,socket.MSG_WAITALL).decode())"
+    )
+    out = subprocess.check_output(
+        ["python3", "-c", script, str(live.root / "agent.sock"), str(version)],
+        **unprivileged(ACTOR),
+    )
+    return json.loads(out)
 
 
 def bpf_objects():
@@ -73,9 +114,13 @@ class Mcp:
                 return message
         raise TimeoutError(method)
 
-    def tool(self, name, params):
+    def tool(self, name, params, error=None):
         reply = self.request("tools/call", {"name": name, "arguments": params})
-        return json.loads(reply["result"]["content"][0]["text"])
+        result = reply["result"]
+        assert bool(result.get("isError")) == (error is not None), reply
+        if error is not None:
+            assert result["structuredContent"] == {"status": "error", "error": error}, reply
+        return json.loads(result["content"][0]["text"])
 
     def close(self):
         self.process.stdin.close()
@@ -98,8 +143,12 @@ def check_types():
         "text",
     )
     fields = [{**ENTRY, "function": f"observe_{t}", "variable": "value"} for t in names]
+    text = {**fields[-1]}
+    del text["application_id"]
     with Live(
-        fixture="./ald-types", fields=fields, public_strings={"value": ["ready"]}
+        fixture="./ald-types",
+        fields=fields,
+        public_strings=[{**text, "literals": ["ready"]}],
     ) as live:
         for name, field in zip(names, fields):
             events = 4 if name == "text" else 1
@@ -121,6 +170,13 @@ def check_types():
                     {"status": "read_failed"},
                     {"status": "truncated"},
                 ], values
+                assert report["captured"] == 1, report
+                assert report["not_captured"] == {
+                    "read_failed": 1,
+                    "redacted": 1,
+                    "truncated": 1,
+                    "unmatched_return": 0,
+                }, report
             else:
                 expected = (
                     False if name == "bool" else -50 if name.startswith("i") else 0
@@ -146,6 +202,15 @@ def run():
             "inspect", request={**ENTRY, "max_events": 101}, error="quota_exceeded"
         )
         live.cli("register", "fixture", actor=1002, error="unauthorized")
+        assert raw_request(live, 2) == {
+            "version": 1,
+            "response": {"status": "error", "result": "version_mismatch"},
+        }
+        assert raw_request(live, 1)["response"] == {
+            "status": "error",
+            "result": "unauthorized",
+        }
+        print("Agent rejected a request from another protocol version")
         assert live.cli("resolve", request=LOCAL)["type"] == "i64"
         mcp = Mcp(live)
         rejected = mcp.request(
@@ -153,10 +218,18 @@ def run():
             {"name": "inspect_variable", "arguments": {**LOCAL, CANARY: True}},
         )
         assert "error" in rejected
-        names = {
-            tool["name"] for tool in mcp.request("tools/list", {})["result"]["tools"]
+        tools = {
+            tool["name"]: tool
+            for tool in mcp.request("tools/list", {})["result"]["tools"]
         }
-        assert names == {"inspect_variable", "session_status", "cancel_session"}
+        assert set(tools) == {"inspect_variable", "session_status", "cancel_session"}
+        schema = tools["inspect_variable"]["inputSchema"]["properties"]
+        assert (schema["duration_seconds"]["minimum"], schema["duration_seconds"]["maximum"]) == (1, 30)
+        assert (schema["max_events"]["minimum"], schema["max_events"]["maximum"]) == (1, 100)
+        assert tools["inspect_variable"]["annotations"]["readOnlyHint"] is False
+        assert tools["session_status"]["annotations"]["readOnlyHint"] is True
+        assert tools["cancel_session"]["annotations"]["idempotentHint"] is True
+        mcp.tool("inspect_variable", {**ENTRY, "variable": "quantity"}, error="unauthorized")
         session = mcp.tool("inspect_variable", {**LOCAL, "max_events": 1})["session_id"]
         assert live.hit(44) == "44,-6,-99"
         result = live.wait(session)
@@ -166,9 +239,9 @@ def run():
         }, result
         assert mcp.tool("session_status", {"session_id": session})["probe_detached"]
         session = mcp.tool("inspect_variable", ENTRY)["session_id"]
-        assert (
-            mcp.tool("cancel_session", {"session_id": session})["status"] == "cancelled"
-        )
+        cancelled = mcp.tool("cancel_session", {"session_id": session})
+        assert cancelled["status"] == "cancelled" and cancelled["probe_detached"], cancelled
+        assert cancelled["function"] == ENTRY["function"], cancelled
         session = mcp.tool("inspect_variable", {**ENTRY, "duration_seconds": 2})[
             "session_id"
         ]
@@ -198,7 +271,7 @@ def run():
                 assert all(e["duration_ns"] > 0 for e in result["events"])
         print("Matched 300 real probe outputs against the fixture truth table")
         with ThreadPoolExecutor(max_workers=6) as pool:
-            attempts = [pool.submit(live.inspect, ENTRY) for _ in range(6)]
+            attempts = [pool.submit(live.inspect, ENTRY, 1) for _ in range(6)]
             granted = []
             denied = 0
             for result in attempts:
@@ -211,6 +284,22 @@ def run():
             for session in granted:
                 assert live.cli("cancel", session)["probe_detached"]
         print("Concurrent requests respected the five-probe per-process quota")
+        # A return probe costs two: 2 + 2 + 1 fills the quota.
+        granted = [live.inspect(RETURN, 1), live.inspect(RETURN, 1), live.inspect(ENTRY, 1)]
+        live.cli("inspect", request={**ENTRY, "max_events": 1}, error="quota_exceeded")
+        live.cli("cancel", granted.pop())
+        live.cli("inspect", request={**RETURN, "max_events": 1}, error="quota_exceeded")
+        for session in granted:
+            assert live.cli("cancel", session)["probe_detached"]
+        print("Return probes count twice against the five-probe quota")
+        # §7.1: at most 100 events per second per process across sessions.
+        first = live.inspect(ENTRY, 60)
+        live.cli("inspect", request={**LOCAL, "max_events": 41}, error="quota_exceeded")
+        second = live.inspect(LOCAL, 40)
+        for session in (first, second):
+            assert live.cli("cancel", session)["probe_detached"]
+        print("Concurrent event budgets on one process were capped at 100")
+        requested = time.monotonic()
         session = live.inspect(ENTRY, ttl=30)
         start = time.monotonic()
         live.hit(4)
@@ -218,13 +307,18 @@ def run():
         live.hit(5)
         time.sleep(max(0, 30.15 - (time.monotonic() - start)))
         live.hit(6)
-        report = live.wait(session, 1)
-        elapsed = time.monotonic() - start
-        assert report["status"] == "expired" and report["probe_detached"]
+        while not (report := live.cli("status", session))["probe_detached"]:
+            assert time.monotonic() - requested < 32, report
+            time.sleep(0.01)
+        detached = time.monotonic()
+        assert report["status"] == "expired" and report["reason"] == "ttl", report
         assert [e["result"]["value"] for e in report["events"]] == [4, 5], report
-        assert elapsed < 31, elapsed
+        # The BPF deadline is at least 30 s after the request was sent, so this
+        # overstates nothing: it is an upper bound on expiry-to-detach latency.
+        latency = detached - (requested + 30)
+        assert latency <= 1, latency
         print(
-            f"30s TTL excluded the post-expiry hit; detach observed at {elapsed:.3f}s"
+            f"30s TTL excluded the post-expiry hit; detach confirmed {latency:.3f}s after the earliest possible expiry"
         )
         longest = 0
         for i in range(100):
@@ -233,6 +327,7 @@ def run():
             assert live.cli("cancel", session)["probe_detached"]
             longest = max(longest, time.monotonic() - begin)
         cleanup = await_cleanup(baseline, 1)
+        assert longest <= 1, longest
         assert len(os.listdir(f"/proc/{live.agent.pid}/fd")) == base_fds
         print(
             f"100 attach/detach cycles, FD/link/map baseline restored, max cancel round-trip {longest:.4f}s, final visibility {cleanup:.4f}s"
@@ -241,7 +336,8 @@ def run():
         session = live.inspect(ENTRY)
         live.fixture.kill()
         live.fixture.wait()
-        assert live.wait(session)["status"] == "failed"
+        killed = live.wait(session)
+        assert killed["status"] == "failed" and killed["reason"] == "target_exited", killed
         await_cleanup(baseline, 1)
     with Live() as live:
         baseline = bpf_objects()
