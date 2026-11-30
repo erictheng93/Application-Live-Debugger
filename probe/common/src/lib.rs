@@ -1,7 +1,9 @@
 //! Internal little-endian wire format. All padding is explicit.
 #![no_std]
 
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
+/// Sampling is in units of 0.01%: 1 is 0.01%, 10_000 is every hit.
+pub const SAMPLE_ALL: u16 = 10_000;
 /// Linux reports /proc/PID/stat starttime in USER_HZ ticks (100 on x86-64).
 pub const NS_PER_TICK: u64 = 10_000_000;
 pub const REGISTER: u8 = 1;
@@ -30,12 +32,13 @@ pub struct WirePlan {
     pub pid: u32,
     pub uid: u32,
     pub max_events: u8,
-    pub sample_percent: u8,
     pub width: u8,
+    /// Sampling rate in units of 0.01% (1..=SAMPLE_ALL).
+    pub sample_rate: u16,
     pub register: u8,
     pub operand: u8,
     pub mode: u8,
-    pub reserved: [u8; 6],
+    pub reserved: [u8; 5],
     /// Thread-group start time in /proc/PID/stat ticks, checked in BPF on every hit.
     pub start_ticks: u64,
     /// BTF-verified offsets of task_struct.group_leader and task_struct.start_boottime.
@@ -54,8 +57,8 @@ impl WirePlan {
             && self.file_offset != 0
             && self.max_events > 0
             && self.max_events <= 100
-            && self.sample_percent > 0
-            && self.sample_percent <= 100
+            && self.sample_rate > 0
+            && self.sample_rate <= SAMPLE_ALL
             && matches!(self.width, 1 | 2 | 4 | 8)
             && self.register < 16
             && matches!(
@@ -73,7 +76,7 @@ impl WirePlan {
                 C_STRING => self.width == 8 && matches!(self.operand, REGISTER | MEMORY),
                 _ => false,
             }
-            && self.reserved == [0; 6]
+            && self.reserved == [0; 5]
             && task_offset(self.leader_offset)
             && task_offset(self.start_offset)
     }
@@ -137,6 +140,7 @@ unsafe impl aya::Pod for WirePlan {}
 unsafe impl aya::Pod for RawEvent {}
 
 const _: () = assert!(core::mem::size_of::<WirePlan>() == 80);
+const _: () = assert!(core::mem::offset_of!(WirePlan, sample_rate) == 54);
 const _: () = assert!(core::mem::size_of::<RawEvent>() == 288);
 
 #[cfg(test)]
@@ -153,7 +157,7 @@ mod tests {
             version: VERSION,
             pid: 1,
             max_events: 100,
-            sample_percent: 1,
+            sample_rate: 100,
             width: 8,
             mode: SCALAR,
             operand: REGISTER,
@@ -169,6 +173,14 @@ mod tests {
             },
             WirePlan {
                 max_events: 101,
+                ..base
+            },
+            WirePlan {
+                sample_rate: 0,
+                ..base
+            },
+            WirePlan {
+                sample_rate: SAMPLE_ALL + 1,
                 ..base
             },
             WirePlan { width: 16, ..base },

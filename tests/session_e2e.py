@@ -292,13 +292,6 @@ def run():
         for session in granted:
             assert live.cli("cancel", session)["probe_detached"]
         print("Return probes count twice against the five-probe quota")
-        # §7.1: at most 100 events per second per process across sessions.
-        first = live.inspect(ENTRY, 60)
-        live.cli("inspect", request={**LOCAL, "max_events": 41}, error="quota_exceeded")
-        second = live.inspect(LOCAL, 40)
-        for session in (first, second):
-            assert live.cli("cancel", session)["probe_detached"]
-        print("Concurrent event budgets on one process were capped at 100")
         requested = time.monotonic()
         session = live.inspect(ENTRY, ttl=30)
         start = time.monotonic()

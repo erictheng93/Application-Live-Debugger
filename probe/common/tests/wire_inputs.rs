@@ -14,7 +14,7 @@ fn mutated_plans_and_events_enforce_wire_limits() {
         mode: SCALAR,
         operand: REGISTER,
         max_events: 100,
-        sample_percent: 1,
+        sample_rate: 100,
         width: 8,
         leader_offset: 2336,
         start_offset: 3232,
@@ -24,14 +24,6 @@ fn mutated_plans_and_events_enforce_wire_limits() {
         assert_eq!(
             WirePlan {
                 max_events: v,
-                ..scalar
-            }
-            .valid(),
-            (1..=100).contains(&v)
-        );
-        assert_eq!(
-            WirePlan {
-                sample_percent: v,
                 ..scalar
             }
             .valid(),
@@ -64,11 +56,21 @@ fn mutated_plans_and_events_enforce_wire_limits() {
         );
         assert_eq!(
             WirePlan {
-                reserved: [v; 6],
+                reserved: [v; 5],
                 ..scalar
             }
             .valid(),
             v == 0
+        );
+    }
+    for v in 0..=u16::MAX {
+        assert_eq!(
+            WirePlan {
+                sample_rate: v,
+                ..scalar
+            }
+            .valid(),
+            (1..=SAMPLE_ALL).contains(&v)
         );
     }
     let string = WirePlan {
@@ -127,7 +129,7 @@ fn events_must_match_the_plan_mode_and_carry_no_stray_bytes() {
         mode,
         operand,
         max_events: 1,
-        sample_percent: 100,
+        sample_rate: SAMPLE_ALL,
         width: 8,
         leader_offset: 8,
         start_offset: 16,
@@ -214,7 +216,7 @@ fn other_wire_versions_are_rejected_on_both_sides() {
         mode: SCALAR,
         operand: REGISTER,
         max_events: 1,
-        sample_percent: 100,
+        sample_rate: SAMPLE_ALL,
         width: 8,
         leader_offset: 8,
         start_offset: 16,
@@ -237,5 +239,9 @@ fn other_wire_versions_are_rejected_on_both_sides() {
         assert!(!RawEvent { version, ..event }.valid(&plan));
     }
     assert_eq!(core::mem::offset_of!(WirePlan, version), 40);
+    // Version 3 carries the sampling rate as a u16 in units of 0.01%.
+    assert_eq!(VERSION, 3);
+    assert_eq!(core::mem::offset_of!(WirePlan, sample_rate), 54);
+    assert_eq!(core::mem::offset_of!(WirePlan, start_ticks), 64);
     assert_eq!(core::mem::offset_of!(RawEvent, version), 24);
 }

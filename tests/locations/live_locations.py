@@ -39,10 +39,14 @@ REJECTED = {
     ("location_sync", "cfa_home", 61): "unsupported_location",   # CFI disagrees with the code
     ("location_twin", "argument", None): "ambiguous_symbol",     # second DIE, no second symbol
     ("location_labelled", "argument", None): "ambiguous_symbol", # untyped label alias
+    ("location_c", "value", 91): "ambiguous_symbol",  # C block scope begins before its declaration
+    ("location_c", "later", 91): "unavailable",       # before the declaration line
+    ("location_c", "later", 92): "unavailable",       # on the declaration line
 }
-SEQUENCES = [0, 44, 50, 51, 100, 2**32 - 1]
+# 49 gives rdi = -1, so offset_value (rdi + 5) wraps modulo 2^64 to 4.
+SEQUENCES = [0, 44, 49, 50, 51, 100, 2**32 - 1]
 # Inputs whose saved i64 reaches the 8/16/32-bit sign boundaries and all-ones.
-BOUNDARIES = SEQUENCES + [49, 178, 32818, 2147483698]
+BOUNDARIES = SEQUENCES + [178, 32818, 2147483698]
 
 
 def field(name, line=20, function="location_fixture"):
@@ -87,7 +91,8 @@ def run():
         result = artifact(function, name, line)
         assert result.returncode and not result.stdout and result.stderr.strip() == reason, (function, name, line, result)
     frames = {"fp_home": (43, "location_frame", {"register_address": {"register": 6, "displacement": -8}}),
-              "sp_home": (52, "location_rsp", STACK)}
+              "sp_home": (52, "location_rsp", STACK),
+              "later": (93, "location_c", {"register_address": {"register": 7, "displacement": 16}})}
     for name, (line, function, operand) in frames.items():
         resolved = json.loads(artifact(function, name, line).stdout)
         assert resolved["operand"] == operand, resolved

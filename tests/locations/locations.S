@@ -115,11 +115,37 @@ location_untyped:
 .size location_labelled, .Llabelled_end-location_labelled
 .Lcode_end:
 
+// Described by a second, C-language compile unit. C block scopes start before a
+// block-scoped declaration, so the inner `value` covers line 91 although it is
+// only written on line 92.
+.globl location_c
+.type location_c,@function
+location_c:
+    .cfi_startproc
+    .loc 1 90 1
+    subq $24, %rsp
+    .cfi_def_cfa_offset 32
+    movq %rdi, 8(%rsp)
+.Lc_block:
+    .loc 1 91 1
+    movq 8(%rsp), %rax
+    .loc 1 92 1
+    movq %rax, 16(%rsp)
+.Lc_block_end:
+    .loc 1 93 1
+    addq $24, %rsp
+    .cfi_def_cfa_offset 8
+    ret
+    .cfi_endproc
+.Lc_end:
+.size location_c, .Lc_end-location_c
+
 // DWARF 4 abbreviations. All reference attributes use unit-relative ref4.
 .section .debug_abbrev,"",@progbits
 .Labbrev:
 .byte 1, 0x11, 1                 // compile_unit with children
 .byte 0x03, 0x08                 // name: string
+.byte 0x13, 0x0b                 // language: data1
 .byte 0x10, 0x17                 // stmt_list: sec_offset
 .byte 0x11, 0x01, 0x12, 0x06     // low_pc: addr, high_pc: data4
 .byte 0, 0
@@ -157,6 +183,9 @@ location_untyped:
 .byte 12, 0x2e, 0                 // subprogram without children
 .byte 0x03, 0x08, 0x11, 0x01, 0x12, 0x06
 .byte 0x3a, 0x0b, 0x40, 0x18
+.byte 0, 0
+.byte 13, 0x34, 0                 // variable with decl_file and decl_line: data1
+.byte 0x03, 0x08, 0x49, 0x13, 0x02, 0x18, 0x3a, 0x0b, 0x3b, 0x0b
 .byte 0, 0, 0
 
 .section .debug_line,"",@progbits
@@ -171,6 +200,7 @@ location_untyped:
 .byte 8
 .byte 1
 .asciz "locations.S"
+.byte 0x1c                        // DW_LANG_Rust: nested blocks decide shadowing
 .long .Llines
 .quad location_fixture
 .long .Lcode_end-location_fixture
@@ -443,4 +473,48 @@ location_untyped:
 .byte 0
 .byte 0
 .Lcu_end:
+
+.Lc_cu:
+.long .Lc_cu_end-.Lc_version
+.Lc_version:
+.short 4
+.long .Labbrev
+.byte 8
+.byte 1
+.asciz "locations.c"
+.byte 0x0c                        // DW_LANG_C99
+.long .Llines
+.quad location_c
+.long .Lc_end-location_c
+.Lc_i64:
+.byte 2
+.asciz "long"
+.byte 5, 8
+.byte 3
+.asciz "location_c"
+.quad location_c
+.long .Lc_end-location_c
+.byte 1, 1, 0x9c                  // File 1, frame base is DW_OP_call_frame_cfa
+.byte 13
+.asciz "value"
+.long .Lc_i64-.Lc_cu
+.byte 2, 0x77, 8                  // breg7 8, written on line 90
+.byte 1, 90
+.byte 13
+.asciz "later"
+.long .Lc_i64-.Lc_cu
+.byte 2, 0x77, 16                 // breg7 16, declared and written on line 92
+.byte 1, 92
+.byte 4
+.quad .Lc_block
+.long .Lc_block_end-.Lc_block
+.byte 13
+.asciz "value"
+.long .Lc_i64-.Lc_cu
+.byte 2, 0x77, 16                 // inner `value`, declared on line 92
+.byte 1, 92
+.byte 0                           // end block
+.byte 0                           // end location_c
+.byte 0
+.Lc_cu_end:
 .section .note.GNU-stack,"",@progbits

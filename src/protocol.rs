@@ -58,6 +58,9 @@ pub const ERROR_CODES: &[&str] = &[
     "malformed_dwarf",
     "invalid_build_evidence",
     "resolver_limit",
+    // The sandboxed resolver worker could not run or returned an invalid reply (SEC-07).
+    "resolver_unavailable",
+    "invalid_response",
     // Probe output failed validation; the session stops rather than report it.
     "invalid_event",
     // Detach not confirmed: `probe_detached` stays false.
@@ -300,9 +303,13 @@ mod tests {
             "redacted",
         ];
         assert_eq!(&ERROR_CODES[..prd.len()], prd);
-        assert_eq!(ERROR_CODES.len(), 40);
+        assert_eq!(ERROR_CODES.len(), 42);
         let unique: std::collections::HashSet<_> = ERROR_CODES.iter().collect();
         assert_eq!(unique.len(), ERROR_CODES.len());
+        // A crashed or misbehaving resolver is distinguishable from an agent failure.
+        for code in ["resolver_unavailable", "invalid_response"] {
+            assert_eq!(wire_code(code), code);
+        }
         assert_eq!(
             SESSION_STATES,
             [

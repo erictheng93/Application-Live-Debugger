@@ -42,6 +42,12 @@ def assert_pie(binary):
     return kind
 
 
+def stack_operand(displacement):
+    """objdump's AT&T spelling of displacement(%rsp); a zero displacement is printed as (%rsp)."""
+    text = "" if displacement == 0 else f"-0x{-displacement:x}" if displacement < 0 else f"0x{displacement:x}"
+    return re.escape(f"{text}(%rsp)")
+
+
 def check_site(binary, code, info, positions, width, expected_line):
     pc = info["pc"]
     if pc not in positions or info["byte_width"] != width:
@@ -106,7 +112,7 @@ def main():
             if opt == 0:
                 # A stack home is captured only after objdump shows the prologue's store to it.
                 if home is None or home["register"] != 7 or not any(
-                        start <= ip < info["pc"] and re.search(rf"mov\S*\s+%\w+,0x{home['displacement']:x}\(%rsp\)$", text)
+                        start <= ip < info["pc"] and re.search(rf"mov\S*\s+%\w+,{stack_operand(home['displacement'])}$", text)
                         for ip, text in disassembly.items()):
                     raise ValueError(f"O0 parameter stack home precedes the fixture prologue store {info}")
         if opt == 3 and any("pc" not in v for v in results.values()):
@@ -123,12 +129,12 @@ def main():
     assert len(set(sites)) == 2, "the no-merge build must preserve distinct addresses"
     denied(["./ald-artifact", "scopes", "duplicate", "value"], {"ambiguous_symbol"})
     # The inner binding shadows the outer one at the inner line; the live matrix checks its value.
-    inner = lookup("scopes", "scoped", "key", markers["inner"])
+    inner = lookup("scopes", "scoped", "level", markers["inner"])
     if not output("addr2line", "-e", "scopes", hex(inner["pc"])).strip().endswith(f"scope_fixture.rs:{markers['inner']}"):
         raise RuntimeError(f"shadowed variable resolved outside its line {inner}")
     # A line of an inlined helper is not a line of the function it was inlined into.
     denied(["./ald-artifact", "scopes", "scoped", "value", str(markers["helper"])], {"unavailable"})
-    outer = lookup("scopes", "scoped", "key", markers["outer"])
+    outer = lookup("scopes", "scoped", "level", markers["outer"])
     if outer.get("type_name") != "u32":
         raise RuntimeError("unique outer variable failed to resolve")
     denied(["./ald-artifact", "scopes", "scoped", "nested", str(markers["outer"])], {"optimized_out"})

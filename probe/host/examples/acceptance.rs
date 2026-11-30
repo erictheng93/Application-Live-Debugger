@@ -250,7 +250,7 @@ mod guest {
             file_offset: offset,
             duration_seconds: 30,
             max_events: 100,
-            sample_percent: 100,
+            sample_rate: 10_000,
             width: 8,
             operand: Operand::Register(5),
             mode: Mode::Scalar,
@@ -523,30 +523,40 @@ mod guest {
             s.detach().unwrap();
         }
         println!("Two concurrent sessions on one target kept separate correct streams");
-        let mut sampled = Session::attach(
-            &object,
-            &exe,
-            Plan {
-                sample_percent: 1,
-                ..base
-            },
-            || true,
-        )
-        .unwrap();
-        writeln!(stdin, "many 3000").unwrap();
-        assert_eq!(stdout.next().unwrap(), "done");
-        sampled.stop().unwrap();
-        let (attempted, dropped) = sampled.counts().unwrap();
-        let mut seen = 0;
-        while let Some(event) = sampled.next().unwrap() {
-            assert_eq!(event.status, CAPTURED);
-            seen += 1;
-        }
+        // Rates are in units of 0.01%.
+        let mut sampled_count = |sample_rate: u16, calls: u32| {
+            let mut sampled = Session::attach(
+                &object,
+                &exe,
+                Plan {
+                    sample_rate,
+                    ..base
+                },
+                || true,
+            )
+            .unwrap();
+            writeln!(stdin, "many {calls}").unwrap();
+            assert_eq!(stdout.next().unwrap(), "done");
+            sampled.stop().unwrap();
+            let (attempted, dropped) = sampled.counts().unwrap();
+            let mut seen = 0;
+            while let Some(event) = sampled.next().unwrap() {
+                assert_eq!(event.status, CAPTURED);
+                seen += 1;
+            }
+            assert_eq!((attempted, dropped), (seen, 0));
+            seen
+        };
+        let seen = sampled_count(100, 3000);
         // Binomial(3000, 0.01): mean 30, standard deviation 5.4.
         assert!((10..=55).contains(&seen), "{seen} sampled hits");
-        assert_eq!((attempted, dropped), (seen, 0));
-        drop(sampled);
         println!("1% sampling captured {seen} of 3000 calls");
+        let seen = sampled_count(30, 20_000);
+        // Binomial(20000, 0.003): mean 60, standard deviation 7.7. The bounds are
+        // -4.5 and +5.1 standard deviations, below the 100-event budget, and exclude
+        // both 1% (mean 200, capped at 100) and 0.03% (mean 6).
+        assert!((25..=99).contains(&seen), "{seen} sampled hits");
+        println!("0.3% sampling captured {seen} of 20000 calls");
         // An unrelated non-root process mapping the same ELF inode.
         fs::set_permissions(".", fs::Permissions::from_mode(0o755)).unwrap();
         let (mut other, mut other_in, mut other_out) = spawn_target(Some(1000));

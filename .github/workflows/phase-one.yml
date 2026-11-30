@@ -28,11 +28,13 @@ jobs:
           mkdir -p target/release-evidence
           # Hosted runners ship /dev/kvm root:kvm 0660. The runner container drops every capability, so the
           # device must be world-accessible for QEMU to open it.
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-          sudo udevadm control --reload-rules
-          sudo udevadm trigger --name-match=kvm
+          # Without /dev/kvm the udev commands may fail; the TCG fallback below must still be recorded.
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules || true
+          sudo udevadm control --reload-rules || true
+          sudo udevadm trigger --name-match=kvm || true
           ls -l /dev/kvm || true
-          if [ -c /dev/kvm ] && [ -r /dev/kvm ] && [ -w /dev/kvm ]; then accel=kvm; else accel=tcg; fi
+          # Decide from an actual read-write open, which is what QEMU needs.
+          if [ -c /dev/kvm ] && (exec 3<>/dev/kvm) 2>/dev/null; then accel=kvm; else accel=tcg; fi
           echo "ALD_ACCEL=$accel" >> "$GITHUB_ENV"
           echo "runner accelerator for functional suites: $accel" | tee target/release-evidence/accelerator.txt
           if [ "$accel" != kvm ]; then echo "::warning::No usable /dev/kvm; functional suites run under TCG and the performance gate will refuse to run"; fi
@@ -100,7 +102,6 @@ jobs:
         continue-on-error: true
         run: |
           scripts/release/supply-chain.sh 2>&1 | tee target/release-evidence/supply-chain.log
-          cp tests/acceptance/evidence/supply-chain-summary.json target/release-evidence/
       - name: Target identity
         id: identity
         continue-on-error: true

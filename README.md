@@ -21,7 +21,7 @@ tests/session-e2e.sh
 使用 `cargo build --locked --release --target x86_64-unknown-linux-musl --bins` 建置執行檔，以 `probe/build-ebpf.sh` 產生 `probe/target/bpfel-unknown-none/release/ald-ebpf`。以下服務端步驟在受支援的 Linux 主機執行。
 
 1. 管理員以 `ald-artifact APPROVED_ELF` 取得受核准檔案的 Build ID 和 SHA-256。從可信任的程序管理器確認目標 PID、UID、開機識別碼與啟動時間。開機識別碼位於 `/proc/sys/kernel/random/boot_id`，啟動時間是 `/proc/PID/stat` 的第 22 欄。
-2. 建立 root 擁有的政策檔與執行目錄。將以下範例的識別值替換為當次核准紀錄。`actor_uid` 指操作 CLI/MCP 的使用者，`uid` 指應用程序。政策與 BPF 物件僅允許管理員寫入。
+2. 建立 root 擁有的政策檔與執行目錄。將以下範例的識別值替換為當次核准紀錄。`actor_uid` 指操作 CLI/MCP 的使用者，`uid` 指應用程序。`approval.gid`（選填）是應用程序必須具有的 GID：設定時，程序的 real、effective、saved 與 filesystem GID 都必須等於此值；省略時四者必須彼此相同，因此僅以 UID 核准的政策不會涵蓋經 set-group-ID 提權的程序。政策與 BPF 物件僅允許管理員寫入。
 3. 以管理員身分執行 `ald-agent /etc/ald/policy.json /opt/ald/ald-ebpf /run/ald`。讓獲授權的使用者可穿越執行目錄。Socket 使用對端 UID 驗證身分。
 
 ```json
@@ -55,7 +55,7 @@ tests/session-e2e.sh
 
 ## 取得快照
 
-以 `actor_uid` 執行下列指令。先把政策中核准的單一欄位物件存為 `request.json`，可以加入 `duration_seconds` 與 `max_events`。預設取樣率為 1%。在 fixture 測試可由管理員於 application 明確設定 `"sample_percent": 100`。
+以 `actor_uid` 執行下列指令。先把政策中核准的單一欄位物件存為 `request.json`，可以加入 `duration_seconds` 與 `max_events`。預設取樣率為 1%。管理員可於 application 設定 `sample_percent`（百分比數字，範圍 0.01 至 100，最小刻度 0.01，例如高頻函式設 `0.3`，fixture 測試設 `100`）；超出範圍或不是 0.01 的倍數時拒絕整份政策。調低取樣不需額外核准，其他限額不變（PRD §7.1）。
 
 ```sh
 ald register fixture
@@ -65,7 +65,7 @@ ald status SESSION_ID
 ald cancel SESSION_ID
 ```
 
-MCP 用戶端透過 stdio 啟動 `ald-mcp`，可呼叫 `inspect_variable`、`session_status`、`cancel_session`。CLI 與 MCP 預設連線至 `/run/ald/agent.sock`，測試可設 `ALD_SOCKET`。同一 UID 可取得自己的 session。到期、額度耗盡或取消都會觸發卸載。結果包含 application、函式、型別、位置、狀態、時間及 drop 計數。`captured` 只計算狀態為 captured 的事件，`not_captured` 依 `read_failed`、`redacted`、`truncated`、`unmatched_return` 分別計數。`no_hits` 表示期限內未取得事件。同一程序上同時進行的 session，其 `max_events` 總和不得超過 100（§7.1 每秒 100 筆），且返回探針佔兩個探針額度，超出時回覆 `quota_exceeded`。錯誤碼及 session 狀態的完整清單定義於 `src/protocol.rs` 的 `ERROR_CODES` 與 `SESSION_STATES`；其他內部原因只寫入稽核紀錄，對外回覆 `agent_failed`。Socket 回覆格式為 `{"version":1,"response":{...}}`，任一端收到其他版本即回覆 `version_mismatch`。MCP 工具的 agent 錯誤以 `isError: true` 的結構化結果 `{"status":"error","error":CODE}` 回傳。
+MCP 用戶端透過 stdio 啟動 `ald-mcp`，可呼叫 `inspect_variable`、`session_status`、`cancel_session`。CLI 與 MCP 預設連線至 `/run/ald/agent.sock`，測試可設 `ALD_SOCKET`。同一 UID 可取得自己的 session。到期、額度耗盡或取消都會觸發卸載。結果包含 application、函式、型別、位置、狀態、時間及 drop 計數。`captured` 只計算狀態為 captured 的事件，`not_captured` 依 `read_failed`、`redacted`、`truncated`、`unmatched_return` 分別計數。`no_hits` 表示期限內未取得事件。每個 session 的 `max_events` 最多 100（§7.1）。同一程序最多同時掛載 5 個探針，返回探針佔兩個探針額度，超出時回覆 `quota_exceeded`。錯誤碼及 session 狀態的完整清單定義於 `src/protocol.rs` 的 `ERROR_CODES` 與 `SESSION_STATES`；其他內部原因只寫入稽核紀錄，對外回覆 `agent_failed`。Socket 回覆格式為 `{"version":1,"response":{...}}`，任一端收到其他版本即回覆 `version_mismatch`。MCP 工具的 agent 錯誤以 `isError: true` 的結構化結果 `{"status":"error","error":CODE}` 回傳。
 
 `approval_ref`（選填，英數與 `-_.:$`，最多 128 字元）是管理員核准紀錄的編號，會寫入每筆稽核紀錄。政策載入時，函式或變數名稱含敏感字詞即拒絕整份政策，例如 password、passwd、secret、token、credential、cookie、apikey、authorization，或完整單字 pin、cvv、ssn、card、auth、session、key、private、otp、jwt（以 `_`、`::`、數字及大小寫切分單字）。
 

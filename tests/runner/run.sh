@@ -16,7 +16,7 @@ tool() { "$@" 2>&1 | head -1 | tr '\t' ' ' || true; }
     printf 'rustc\t%s\n' "$(tool rustc -V)"
     printf 'rustc_ebpf_nightly\t%s\n' "$(tool rustc +nightly-2026-09-28 -V)"
     printf 'cargo\t%s\n' "$(tool cargo -V)"
-    printf 'bpf_linker\t%s\n' "$(tool bpf-linker --version)"
+    printf 'bpf_linker\t%s\n' "$(PATH="$repo/target/ald-tools:$PATH" tool bpf-linker --version)"
     printf 'build_flags\tRUSTFLAGS=%s CARGO_ENCODED_RUSTFLAGS=%s cargo_config=%s\n' "${RUSTFLAGS:-}" "${CARGO_ENCODED_RUSTFLAGS:-}" \
         "$(tr '\n' ';' < "$repo/.cargo/config.toml" 2>/dev/null)"
     printf 'git_commit\t%s\n' "$(git -C "$repo" rev-parse HEAD 2>/dev/null || echo unknown)"

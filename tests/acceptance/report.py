@@ -107,8 +107,11 @@ def main():
     if not same_floor:
         raise ValueError("count-only run lacks matching release fixture digest")
     stress, = records(benchmark,"STRESS")
-    single, = records(benchmark,"SINGLE_SESSION")
     summary, = records(benchmark,"PAIRED_SUMMARY")
+    # NFR-03 as amended (PRD 9.2): one uninterrupted 30 s-TTL session at 0.25% per probed side.
+    if (summary["sample_percent"], summary["session_ttl_seconds"], summary["max_events"], summary["offered_hz"],
+            summary["window_seconds"], summary["pairs"]) != (0.25, 30, 100, 1000, 29, 5):
+        raise ValueError("benchmark parameters differ from NFR-03")
     limits = {"cpu_percent": 5, "p95_ns": 5, "p99_ns": 10}
     thresholds = {key: True for key in limits}
     full_windows = True
@@ -118,30 +121,26 @@ def main():
         for key, limit in limits.items():
             thresholds[key] &= baseline[key] > 0 and (probed[key] / baseline[key] - 1) * 100 <= limit
         for workload in (baseline, probed):
-            spans = workload["segments"]
-            full_windows &= (workload["rate"] == 1000 and sum(s["requested_hits"] for s in spans) == 30_000
-                             and all(s["hits"] == s["requested_hits"] and s["hits"] / s["elapsed"] >= 0.99 * 1000
-                                     for s in spans))
-        full_windows &= all(s["attached_after_load"] and s["session"]["captured"] > 0 for s in probed["segments"])
+            span, = workload["segments"]
+            full_windows &= (workload["rate"] == 1000 and span["requested_hits"] == 29_000
+                             and span["hits"] == span["requested_hits"] and span["hits"] / span["elapsed"] >= 0.99 * 1000)
+        span, = probed["segments"]
+        session = span["session"]
+        full_windows &= (span["attached_after_load"] and session["reason"] == "cancelled"
+                         and 0 < session["captured"] < 100 and session["dropped"] == 0)
     if thresholds != gate["thresholds"] or full_windows != gate["traffic_and_attachment"]:
         raise ValueError("reported performance gate disagrees with paired measurements")
-    covered = (single["reason"] == "ttl" and single["requested_seconds"] == 30
-               and single["load_elapsed_seconds"] >= 30 and single["offered_hz"] == 1000
-               and single["sample_percent"] == 1 and single["max_events"] == 100
-               and single["captured"] > 0 and single["dropped"] == 0 and single["probe_detached"])
-    if covered != (gate["single_uninterrupted_30s_session"] == "covered"):
-        raise ValueError("reported session coverage disagrees with the quota-boundary event")
-    passed = full_windows and covered and all(thresholds.values())
+    passed = full_windows and all(thresholds.values())
     exits = [line for line in benchmark.decode().splitlines() if line.startswith("ALD_GUEST_EXIT=")]
     if exits != [f"ALD_GUEST_EXIT={int(not passed)}"]:
         raise ValueError("benchmark process status disagrees with the measured gate")
     trap, = records(floor,"TRAP_SUMMARY")
-    extended = {"pairs": records(benchmark, "EXTENDED_PAIR"), "summary": records(benchmark, "EXTENDED_SUMMARY")}
-    if len(extended["pairs"]) != 5 or len(extended["summary"]) != 1:
-        raise ValueError("missing the labelled extended single-session measurement")
-    report = {"run_env":envs, "extended_single_session_non_gating":extended, "environment":env, "matrix_matches_benchmark":same_capture,
+    accelerator = envs["benchmark"]["host"].get("accelerator")
+    # A TCG (software emulation) measurement is never a native result.
+    report = {"run_env":envs, "accelerator":accelerator, "native_result":accelerator == "kvm",
+              "environment":env, "matrix_matches_benchmark":same_capture,
               "floor_fixture_matches_benchmark":same_floor, "benchmark_passed":passed,"gate":gate, "paired_summary":summary,
-              "per_pair":pairs, "workloads":[compact(r) for r in workloads], "single_session":single,
+              "per_pair":pairs, "workloads":[compact(r) for r in workloads],
               "stress":stress, "count_only_perf_uprobe":{"environment":floor_env[0], "summary":trap, "pairs":records(floor,"TRAP_PAIR")},
               "matrix":{"artifact_sha256":matrix_env[0], "fixtures":records(matrix,"MATRIX"), "live_checks":captures,
                         "matched_values":sum(r["cases"] for r in captures)},

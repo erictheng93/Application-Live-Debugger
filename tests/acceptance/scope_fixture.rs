@@ -22,22 +22,24 @@ fn observe(value: u32) -> u32 {
     black_box(value)
 }
 
-// Inlined into `scoped`; its line belongs to this function's source, not `scoped`'s.
-#[inline(always)]
-fn tripled(value: u32) -> u32 {
-    let mixed = black_box(value) ^ 0x5a5a;
-    black_box(mixed) // helper
-}
-
 #[inline(never)]
 fn scoped(value: u32, nested: bool) -> u32 {
-    let key = black_box(value + 5);
+    let level = black_box(value + 5);
     if nested {
-        let key = black_box(value + 3);
-        observe(key); // inner
+        let level = black_box(value + 3);
+        observe(level); // inner
     }
     black_box(tripled(value));
-    observe(key) // outer
+    observe(level) // outer
+}
+
+// Inlined into `scoped` and placed after it, so only the inlined-line exclusion, not
+// the before-the-function check, can reject this line for `scoped`.
+#[inline(always)]
+fn tripled(value: u32) -> u32 {
+    // The xor has line rows of its own; a black_box call line would have only hint.rs rows.
+    let mixed = black_box(value) ^ 0x5a5a; // helper
+    black_box(mixed)
 }
 
 #[inline(never)]

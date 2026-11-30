@@ -9,7 +9,7 @@ import statistics
 import struct
 import subprocess
 
-from benchmark import emit, workload
+from benchmark import PAIRS, SAMPLE_PERCENT, WINDOW_SECONDS, emit, workload
 from live import Live
 
 
@@ -43,21 +43,22 @@ def main():
     emit("FLOOR_ENV", {"arch":os.uname().machine, "kernel":os.uname().release,
                        "fixture_sha256":hashlib.sha256(Path("ald-fixture").read_bytes()).hexdigest(),
                        "toolchain":Path("toolchain.txt").read_text(),
-                       "comparison":"count-only perf uprobe on fixture_quantity vs no uprobe"})
+                       "comparison":"count-only perf uprobe on fixture_quantity vs no uprobe",
+                       "pairs":PAIRS, "window_seconds":WINDOW_SECONDS})
     increases = {key:[] for key in ("cpu_percent", "p95_ns", "p99_ns")}
-    with Live(sample=1) as live:
+    with Live(sample=SAMPLE_PERCENT) as live:
         workload(live, 1000, [1], False, "unattached_warmup")
-        for pair in range(5):
+        for pair in range(PAIRS):
             observations = {}
             for counted in (bool(pair % 2), not bool(pair % 2)):
                 if counted:
                     with fixture_counter(live) as fd:
-                        stats = workload(live, 1000, [5], False, f"kernel_uprobe_{pair}")
+                        stats = workload(live, 1000, [WINDOW_SECONDS], False, f"kernel_uprobe_{pair}")
                         events, = struct.unpack("<Q", os.read(fd, 8))
                     if events != stats["segments"][0]["hits"]:
                         raise RuntimeError(f"perf count mismatch: {events} vs {stats['segments']}")
                 else:
-                    stats = workload(live, 1000, [5], False, f"no_uprobe_{pair}")
+                    stats = workload(live, 1000, [WINDOW_SECONDS], False, f"no_uprobe_{pair}")
                 observations[counted] = stats
             deltas = {key: 100 * (observations[True][key] / observations[False][key] - 1)
                       for key in increases}

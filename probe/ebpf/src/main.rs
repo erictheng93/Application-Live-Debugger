@@ -88,8 +88,8 @@ fn same_incarnation(plan: &WirePlan) -> bool {
 
 #[inline(always)]
 fn sampled(plan: &WirePlan) -> bool {
-    plan.sample_percent == 100
-        || unsafe { bpf_get_prandom_u32() } % 100 < u32::from(plan.sample_percent)
+    plan.sample_rate == SAMPLE_ALL
+        || unsafe { bpf_get_prandom_u32() } % u32::from(SAMPLE_ALL) < u32::from(plan.sample_rate)
 }
 
 #[inline(always)]

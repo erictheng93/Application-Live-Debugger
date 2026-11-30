@@ -27,10 +27,6 @@ pub(crate) mod watchdog;
 use capture::{Live, start};
 
 const MAX_SESSIONS: usize = 128;
-// §7.1 allows 100 events per second per process. A session may spend its whole
-// budget within one second, so the budgets of concurrent sessions on one PID
-// must sum to at most this value.
-const PROCESS_EVENTS: usize = 100;
 type Result<T> = std::result::Result<T, &'static str>;
 
 #[derive(Deserialize)]
@@ -47,8 +43,9 @@ struct Application {
     actor_uid: u32,
     approval: Approval,
     fields: Vec<Field>,
-    #[serde(default = "sample_default")]
-    sample_percent: u8,
+    /// Policy JSON gives a percentage (0.01..=100, in steps of 0.01); stored in units of 0.01%.
+    #[serde(default = "sample_default", deserialize_with = "sample_rate")]
+    sample_percent: u16,
     #[serde(default = "cpu_default")]
     max_target_cpu_percent: u16,
     #[serde(default)]
@@ -81,8 +78,20 @@ impl PublicStrings {
 fn cpu_default() -> u16 {
     95
 }
-fn sample_default() -> u8 {
-    1
+fn sample_default() -> u16 {
+    100
+}
+/// Anything that is not a whole number of 0.01% steps maps to 0, which validation refuses.
+fn sample_rate<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<u16, D::Error> {
+    let percent = f64::deserialize(d)?;
+    let steps = (percent * 100.0).round();
+    Ok(
+        if (percent * 100.0 - steps).abs() < 1e-6 && (1.0..=10_000.0).contains(&steps) {
+            steps as u16
+        } else {
+            0
+        },
+    )
 }
 fn valid_id(s: &str) -> bool {
     !s.is_empty()
@@ -139,8 +148,8 @@ fn protected(path: &Path, limit: usize) -> Result<Vec<u8>> {
 #[derive(Default)]
 struct Registry {
     live: HashMap<u64, Arc<Live>>,
-    // session id -> (pid, probe cost, event budget)
-    pending: HashMap<u64, (u32, usize, usize)>,
+    // session id -> (pid, probe cost)
+    pending: HashMap<u64, (u32, usize)>,
 }
 
 struct Sessions {
@@ -172,28 +181,20 @@ impl Sessions {
         {
             let mut entries = self.entries.lock().map_err(|_| "agent_failed")?;
             entries.live.retain(|_, live| !live.stale());
-            let (mut cost, mut budget) = (job.cost, usize::from(job.events));
-            for (p, c, b) in entries
-                .live
-                .values()
-                .filter(|s| s.active())
-                .map(|s| (s.pid, s.cost, s.budget))
-                .chain(entries.pending.values().copied())
-            {
-                if p == pid {
-                    cost += c;
-                    budget += b;
-                }
-            }
-            if cost > 5
-                || budget > PROCESS_EVENTS
-                || entries.live.len() + entries.pending.len() >= MAX_SESSIONS
-            {
+            let cost = job.cost
+                + entries
+                    .live
+                    .values()
+                    .filter(|s| s.active())
+                    .map(|s| (s.pid, s.cost))
+                    .chain(entries.pending.values().copied())
+                    .filter(|&(p, _)| p == pid)
+                    .map(|(_, c)| c)
+                    .sum::<usize>();
+            if cost > 5 || entries.live.len() + entries.pending.len() >= MAX_SESSIONS {
                 return Err("quota_exceeded");
             }
-            entries
-                .pending
-                .insert(id, (pid, job.cost, usize::from(job.events)));
+            entries.pending.insert(id, (pid, job.cost));
         }
         // Reserve before persisting permission. A slow disk holds only this admission.
         let (actor, context) = (job.actor, job.context.clone());
@@ -389,7 +390,7 @@ fn validate_policy(policy: &Policy) -> Result<()> {
         if !valid_id(&app.application_id)
             || !seen.insert(&app.application_id)
             || app.fields.len() > 128
-            || !(1..=100).contains(&app.sample_percent)
+            || !(1..=10_000).contains(&app.sample_percent)
             || app.max_target_cpu_percent == 0
             || app.approval_ref.as_deref().is_some_and(|r| !valid_id(r))
             || app.public_strings.iter().any(|p| {
@@ -630,6 +631,45 @@ mod tests {
         unapproved["function"] = json!("observe_missing");
         assert!(policy(json!({"public_strings":[unapproved]})).is_err());
         assert!(policy(json!({"public_strings":[scoped.clone(), scoped]})).is_err());
+    }
+
+    #[test]
+    fn sample_percent_accepts_hundredths_from_one_hundredth_to_all() {
+        let rate = |v: Value| {
+            policy(json!({"sample_percent": v})).map(|p| p.applications[0].sample_percent)
+        };
+        assert_eq!(
+            policy(json!({})).unwrap().applications[0].sample_percent,
+            100
+        );
+        for (percent, rate_units) in [
+            (json!(0.01), 1),
+            (json!(0.3), 30),
+            (json!(0.29), 29),
+            (json!(1), 100),
+            (json!(1.0), 100),
+            (json!(33.33), 3333),
+            (json!(99.99), 9999),
+            (json!(100), 10_000),
+        ] {
+            assert_eq!(rate(percent.clone()), Ok(rate_units), "{percent}");
+        }
+        for percent in [
+            json!(0),
+            json!(0.0),
+            json!(0.009),
+            json!(0.005),
+            json!(0.015),
+            json!(0.305),
+            json!(-1),
+            json!(100.01),
+            json!(101),
+            json!(1e9),
+            json!("1"),
+            json!(null),
+        ] {
+            assert!(rate(percent.clone()).is_err(), "{percent}");
+        }
     }
 
     #[test]

@@ -1,5 +1,6 @@
 #!/bin/sh
-# Scan both resolved dependency graphs. Full reports go to target/; a compact summary is tracked in tests/acceptance/evidence.
+# Scan both resolved dependency graphs. Full reports and a compact summary go to target/release-evidence,
+# outside the checkout's tracked files, so later runs do not record a dirty tree.
 set -eu
 repo=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
 cd "$repo"
@@ -36,8 +37,8 @@ for manifest in Cargo.toml probe/ebpf/Cargo.toml; do
     # The generator names files after package.name (e.g. ald-ebpf.cdx.json).
     cp "$tmp/src/$dir/"*.cdx.json "$out/"
 done
-# Compact, tracked summary of the reports above. Unmaintained notices must match a documented ignore in deny.toml.
-python3 - "$out" scripts/release/deny.toml tests/acceptance/evidence/supply-chain-summary.json <<'SUMMARY'
+# Compact summary of the reports above. Unmaintained notices must match a documented ignore in deny.toml.
+python3 - "$out" scripts/release/deny.toml target/release-evidence/supply-chain-summary.json <<'SUMMARY'
 import hashlib, json, re, subprocess, sys
 from pathlib import Path
 

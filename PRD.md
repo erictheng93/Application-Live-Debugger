@@ -217,7 +217,7 @@ bpftrace 的安全模式及 BPF Verifier 並非完整沙盒。若無法可靠限
 |---|---|---|
 | NFR-01 | 擷取正確性 | 支援矩陣至少 100 筆已知輸入/回傳/局部變數案例；所有宣告成功的值 100% 正確；無法取得一律有狀態；必要 P0 fixture 覆蓋全部通過。 |
 | NFR-02 | 探針清理 | TTL 後不得開始新讀取（容許到期前已開始事件標記）；正常情況 ≤ 1 秒卸載，故障測試 ≤ 5 秒回收（host 存活前提），驗證 link/FD/map。 |
-| NFR-03 | 效能 | 受支援 benchmark、1 個 probe、1,000 hits/s、單一不中斷 session 持續掛載 30 秒；取樣率取不致於 30 秒內耗盡 §7.1 事件上限的最高值（上限 100 筆時為 0.3%，預期約 90 筆事件），不得以多個 session 接續或調高事件上限達成；相對無 probe 基線，CPU 使用量相對增加 ≤ 5%、P95 latency 增幅 ≤ 5%、P99 ≤ 10%，無非預期錯誤。 |
+| NFR-03 | 效能 | 受支援 benchmark、1 個 probe、1,000 hits/s、單一不中斷 session（TTL 30 秒）；TTL 自掛載起算，量測視窗取其中 29 秒；取樣率 0.25%（預期約 72 筆事件，使隨機波動下耗盡 §7.1 的 100 筆上限的機率低於 0.1%），不得以多個 session 接續或調高事件上限達成；相對無 probe 基線，CPU 使用量相對增加 ≤ 5%、P95 latency 增幅 ≤ 5%、P99 ≤ 10%，無非預期錯誤。 |
 | NFR-04 | 資源可控 | 壓測至 10,000 hits/s 或環境安全上限，記錄 CPU、P95/P99、RSS、ring drops；超預算可停止並恢復基線。Ring 滿時不阻塞服務；drop count 可觀測。 |
 | NFR-05 | 可維護性 | cargo fmt、clippy（專案訂定 warnings 政策）、單元/整合/安全測試全部通過；公開 API 與 wire schema 有版本、錯誤碼與相容性測試。 |
 | NFR-06 | 可重現性 | CI 固定 Rust toolchain 與依賴；Linux privileged fixture 在隔離 VM/runner 執行；記錄 kernel、CPU、rustc、flags、artifact digest、BPF 版本、測試輸出。 |
@@ -260,7 +260,7 @@ Session：requested → validated → active → stopping → completed / failed
 | 高頻 Uprobe trap / return 配對 | 預算、硬上限、基準測試、kill switch；支援有限 return 模式。 |
 | 高權限 Agent / parser | 權限分離、隔離、fuzz、核准及外部安全審查。 |
 | bpftrace 沙盒不可充分證明 | Optional、預設關閉；未通過審查則限定測試環境。 |
-| NFR-03 與 §7.1 事件上限衝突（已決議） | 原訂 1% 取樣於 1,000 hits/s 下 30 秒約產生 300 筆事件，超過單一 session 100 筆上限，session 約 10 秒即停止。決議：維持 100 筆上限，改以低於 1% 的取樣率完成單一 session 的 30 秒量測；每次命中的 trap 成本與取樣率無關，量測仍反映掛載開銷。 |
+| NFR-03 與 §7.1 事件上限衝突（已決議） | 原訂 1% 取樣於 1,000 hits/s 下 30 秒約產生 300 筆事件，超過單一 session 100 筆上限，session 約 10 秒即停止。決議：維持 100 筆上限，改以 0.25% 取樣率在單一 30 秒 session 內完成 29 秒量測（0.3% 時每組約 9% 機率因隨機波動耗盡額度）；每次命中的 trap 成本與取樣率無關，量測仍反映掛載開銷。 |
 | addr2line 未採用（已決議） | Resolver 需要逐列檢查 is_stmt、指令邊界與不連續 PC 範圍，直接使用 gimli 行號程式；addr2line 的查詢介面不提供這些資訊，故自必要函式庫移除。 |
 | 開源治理、SLO、資料保留 | 專案名稱、授權、支持矩陣、正式效能 SLO、維護者/審查人、保留政策待產品方確認。 |
 

@@ -53,7 +53,7 @@ fixture 一律以 PIE 建置。矩陣現在斷言每個 fixture 為 `ET_DYN`、�
 
 此次端到端測試中，30 秒 TTL 後的呼叫未產生事件，30.477 秒時已確認卸載。100 次掛載與卸載後的 FD、link、map 數量回到基準。SIGKILL 回收耗時 0.1244 秒。以 SIGSTOP 模擬 agent 卡住時，獨立 watchdog 在 3.4909 秒內回收。詳見[端到端紀錄](../tests/acceptance/evidence/e2e.serial.log.gz)。
 
-先前一次本機執行列出 105 個 runtime 與 27 個 eBPF SBOM 元件，RustSec 0 個已知漏洞，另有 `chrono` 停止維護通知（RUSTSEC-2026-0543），授權與來源掃描無錯誤；原始輸出只存在於被忽略的 `target/`，未納入證據。`deny.toml` 現加入 advisories 與 bans，並以附理由的 ignore 記錄該通知（提議的例外，核准者尚待維護者確認，並非已核准）。`scripts/release/supply-chain.sh` 會寫出 `tests/acceptance/evidence/supply-chain-summary.json`；cargo-deny 與 cargo-cyclonedx 未安裝於本機，尚未執行，該檔須由 CI 或維護者產生後提交。
+先前一次本機執行列出 105 個 runtime 與 27 個 eBPF SBOM 元件，RustSec 0 個已知漏洞，另有 `chrono` 停止維護通知（RUSTSEC-2026-0543），授權與來源掃描無錯誤；原始輸出只存在於被忽略的 `target/`，未納入證據。`deny.toml` 現加入 advisories 與 bans，並以附理由的 ignore 記錄該通知（提議的例外，核准者尚待維護者確認，並非已核准）。`scripts/release/supply-chain.sh` 會寫出 `target/release-evidence/supply-chain-summary.json`（不在受版本控制的檔案中，避免之後的 `ALD_ENV` 紀錄為 `git_dirty=yes`），CI 一併上傳；cargo-deny 與 cargo-cyclonedx 未安裝於本機，尚未執行。
 
 ## 相容性
 
@@ -71,11 +71,11 @@ NFR-03 的 CPU、P95、P99 相對增幅上限依序為 5%、5%、10%。檢查五
 | P95 延遲 | +16.51% | +26.44% | +5% |
 | P99 延遲 | +62.66% | +76.18% | +10% |
 
-NFR-03 要求每秒 1,000 hits、取樣率 1% 的 30 秒負載（約 300 個取樣事件），但 §7.1 限制單一 session 為 100 個事件，兩者互相衝突，屬待決的規格問題，本專案未更動產品限制。舊測量用六個 5 秒視窗配對，視窗之間約 3.2 秒未插樁，且不含 attach/cancel 的 CPU；舊紀錄每個視窗只送出 4,996–4,999 筆（迴圈在視窗邊界提前中止），使「流量充足」旗標為偽陰性，暖機僅 2 秒。配對基準將多次有界 session 的活躍區間及間隔分別記錄。單一 session 的實測須另列停止時間與原因。本次實測在 10.199 秒用完 100 個事件配額，drop 為 0。工作負載持續至 30 秒，額度用完後仍執行 19,820 次呼叫。效能門檻仍阻擋 Phase 1 發布。
+上表的舊測量以 1% 取樣、六個 5 秒視窗配對，視窗之間約 3.2 秒未插樁，且不含 attach/cancel 的 CPU；舊紀錄每個視窗只送出 4,996–4,999 筆（迴圈在視窗邊界提前中止），使「流量充足」旗標為偽陰性，暖機僅 2 秒。當時的單一 session 實測在 10.199 秒用完 100 個事件配額，drop 為 0，額度用完後仍執行 19,820 次呼叫。NFR-03 與 §7.1 事件上限的衝突已於 PRD §9.2 決議，量測方法改為下述單一 session。效能門檻仍阻擋 Phase 1 發布。
 
 在相同 fixture 上，僅啟用核心 uprobe 計數的對照實驗（舊紀錄僅 3 組配對，PRD 方法要求至少 5 組）得到 CPU 增幅中位數 72.86%，14,995 次呼叫與核心計數相符。連結檢查（`link-inspection`）只證明發布版持有一條 `uprobe_multi` 連結；Linux 6.6 的 link info 不回報 PID（`reported_pid: null`），故該紀錄不能證明 PID 限定。PID 限定由 attach 呼叫（`UProbeScope::OneProcess`）與探針內的 PID 比對推得；`tests/acceptance/link_inspection.py` 另以同一執行檔的第二個程序做行為測試（`PID_SCOPE_BEHAVIOUR`），本工作目錄已執行一次通過，尚未納入 `evidence/`。這些數據描述本機模擬環境。以每秒 10,000 次為壓測目標，實測無探針約 9,999 次、插樁觀測區間約 9,073 次、卸載後約 9,990 次，檢查時核心物件已回到基準。[實測資料與產物雜湊](../tests/acceptance/evidence/results.json)
 
-benchmark.py 已修正：不再於視窗邊界截斷請求，達成率低於 99% 會標為不足，暖機長度可由 `ALD_WARMUP_SECONDS` 設定（預設 10 秒）並記錄；trap_floor 改為 5 組配對；另加非閘門的延伸量測（單一連續 30 秒 session，250 hits/s、1% 取樣，偏離 PRD 的 1,000 hits/s）。這些修改尚未重跑完整基準，上表仍是舊數據。
+benchmark.py 依修訂後的 NFR-03 量測：預熱後五組配對，每側為每秒 1,000 hits 的 29 秒視窗；插樁側在視窗前掛載單一 session（TTL 30 秒、事件上限 100、取樣率 0.25%，預期約 72 筆事件），視窗結束後確認同一 session 仍在掛載，再取消；該 session 須因此取消而結束，且事件少於 100 筆、drop 為 0。TTL 為 30 秒硬上限且自掛載起算，因此視窗提早 1 秒結束，保留最後一次狀態查詢的時間；視窗內不掛載也不取消。session 因任何原因提前結束（事件額度、TTL、drop、保護機制）即判定該次量測不足，並在 `PAIR` 紀錄回報擷取數、drop 數與停止原因。CPU 涵蓋 fixture、agent 與 watchdog，並同時列出相對與絕對增幅。報告列出五組的中位數與最差值、原始延遲資料與實際達成的流量；門檻未通過時以非零狀態結束。trap_floor 使用相同的 29 秒視窗以便比較。`report.py` 記錄加速器，TCG 下的數據標為 `native_result: false`，不得當成原生結果。暖機長度可由 `ALD_WARMUP_SECONDS` 設定（預設 10 秒）。上表仍是舊數據。
 
 工作流程現將各測試分成獨立步驟，效能閘門最後執行且必須在 KVM 下（否則拒絕），最後一步統計失敗的步驟。尚未在 GitHub 上執行過。
 

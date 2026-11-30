@@ -1,7 +1,6 @@
 """Measure the live diagnostic pipeline and the same fixture without an attached probe."""
 import array
 import base64
-from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import math
@@ -122,77 +121,21 @@ def workload(live, rate, windows, attached, pair, batch_size=1):
     return stats
 
 
-def single_session(live):
-    """Observe a single 30-second request, including the real quota-stop interval."""
-    session = live.inspect(ENTRY, count=100, ttl=30)
-    start = time.monotonic_ns()
-
-    def observe():
-        last_active_lower = start
-        while time.monotonic_ns() - start < 35_000_000_000:
-            before = time.monotonic_ns()
-            status = live.cli("status", session)
-            after = time.monotonic_ns()
-            if status["probe_detached"]:
-                return status, last_active_lower, after
-            last_active_lower = before
-            time.sleep(0.1)
-        raise RuntimeError("single-session detach was not observed")
-
-    with ThreadPoolExecutor(max_workers=1) as executor:
-        watcher = executor.submit(observe)
-        _, load = traffic(live, 1000, 30)
-        final, lower, upper = watcher.result()
-    events = final["events"]
-    expired = final["reason"] == "ttl"
-    exhausted = final["reason"] == "event_budget" and final["captured"] == 100
-    if not (expired or exhausted) or final["dropped"] or not events:
-        raise RuntimeError(f"unexpected single-session quota result: {final['reason']}")
-    last = events[-1]
-    if last["result"]["status"] != "captured":
-        raise RuntimeError("failed quota-boundary capture")
-    quota_hit = last["result"]["value"] + 1 if exhausted else None
-    emit("SINGLE_SESSION", {"requested_seconds":30,"offered_hz":1000,"sample_percent":1,"max_events":100,
-         "load_hits":load["hits"],"load_elapsed_seconds":load["elapsed"],"session_id":session,
-         "reason":final["reason"],"captured":final["captured"],"dropped":final["dropped"],
-         "probe_detached":final["probe_detached"],"hits_at_budget":quota_hit,
-         "hits_after_budget":load["hits"]-quota_hit if exhausted else None,
-         "budget_capture_seconds_after_attach_ack":(last["timestamp_ns"]-start)/1e9 if exhausted else None,
-         "detach_seconds_after_attach_ack_lower":(max(lower,last["timestamp_ns"])-start)/1e9,
-         "detach_seconds_after_attach_ack_upper":(upper-start)/1e9})
-    return expired and load["elapsed"] >= 30
-
-
 WARMUP_SECONDS = int(os.environ.get("ALD_WARMUP_SECONDS", "10"))
-EXTENDED_HZ = 250  # fixture-only: 1% of 250/s is ~2.5 events/s, so ~75 events fit one 30 s session's 100-event cap.
+PAIRS = 5
+# PRD NFR-03 / section 9.2: one uninterrupted session at the highest sampling rate that does not
+# exhaust the 100-event budget within 30 s at 1,000 hits/s. The TTL is the 30 s hard limit and
+# starts at attach, before the window; the window ends 1 s earlier so that the final status call
+# can still observe the session attached.
+SAMPLE_PERCENT = 0.25
+SESSION_TTL_SECONDS = 30
+WINDOW_SECONDS = 29
+MAX_EVENTS = 100
 
 
 def window_complete(rate, segment):
     """Requested count sent and the offered rate sustained within 1% (a real shortfall, not a loop artefact)."""
     return segment["hits"] == segment["requested_hits"] and segment["hits"] / segment["elapsed"] >= 0.99 * rate
-
-
-def extended_single_session(live):
-    """Additional, non-gating measurement: one uninterrupted 30 s session per side with a lowered offered rate."""
-    increases = {key: [] for key in ("cpu_percent", "p95_ns", "p99_ns")}
-    for pair in range(5):
-        observations = {}
-        for attached in (bool(pair % 2), not bool(pair % 2)):
-            observations[attached] = workload(live, EXTENDED_HZ, [30], attached, f"extended_{pair}")
-        base, probe = observations[False], observations[True]
-        segment, = probe["segments"]
-        deltas = {key: (probe[key] / base[key] - 1) * 100 for key in increases}
-        for key, value in deltas.items():
-            increases[key].append(value)
-        emit("EXTENDED_PAIR", {"pair": pair, "increase_percent": deltas, "reason": segment["session"]["reason"],
-                               "captured": segment["session"]["captured"], "dropped": segment["session"]["dropped"],
-                               "attached_for_whole_load": segment["attached_after_load"],
-                               "baseline_complete": window_complete(EXTENDED_HZ, base["segments"][0]),
-                               "probed_complete": window_complete(EXTENDED_HZ, segment)})
-    emit("EXTENDED_SUMMARY", {"offered_hz": EXTENDED_HZ, "sample_percent": 1, "max_events": 100, "window_seconds": 30,
-                              "deviates_from_prd": "offered rate is 250/s instead of 1000/s so that one 1% session needs ~30 s to reach the 100-event cap (PRD NFR-03 vs 7.1)",
-                              "gating": False,
-                              "increase_percent": {k: {"median": statistics.median(v), "worst": max(v)} for k, v in increases.items()}})
 
 
 def main():
@@ -203,37 +146,47 @@ def main():
          "bpf":subprocess.check_output(["bpftool","version"],text=True).strip(),
          "sha256":{p:hashlib.sha256(Path(p).read_bytes()).hexdigest() for p in ("ald-fixture","ald-agent","ald-ebpf")},
          "clock_ticks_per_second":os.sysconf("SC_CLK_TCK"),"cpu_groups":["fixture","agent and watchdog"],
-         "sample_percent":1,"warmup_seconds":WARMUP_SECONDS,"optimization":"release opt-level=3 debuginfo=2 strip=none"})
+         "sample_percent":SAMPLE_PERCENT,"warmup_seconds":WARMUP_SECONDS,"optimization":"release opt-level=3 debuginfo=2 strip=none"})
     increments = {key: [] for key in ("cpu_percent", "p95_ns", "p99_ns")}
     sufficient = True
-    with Live(sample=1) as live:
+    with Live(sample=SAMPLE_PERCENT) as live:
         traffic(live, 1000, WARMUP_SECONDS)
-        warmup = live.inspect(ENTRY)
+        warmup = live.inspect(ENTRY, count=MAX_EVENTS, ttl=SESSION_TTL_SECONDS)
         traffic(live, 1000, WARMUP_SECONDS)
         finished = live.cli("cancel", warmup)
         if not finished["probe_detached"] or not finished["captured"]:
             raise RuntimeError("probed warm-up failed")
-        for pair in range(5):
+        for pair in range(PAIRS):
             observations = {}
             for attached in (bool(pair % 2), not bool(pair % 2)):
-                observations[attached] = workload(live, 1000, [5]*6, attached, pair)
+                # The probed side attaches one session before the window and checks it after.
+                observations[attached] = workload(live, 1000, [WINDOW_SECONDS], attached, pair)
             base, probe = observations[False], observations[True]
             deltas = {}
             for key in increments:
                 deltas[key] = (probe[key] / base[key] - 1)*100 if base[key] else None
                 if deltas[key] is not None:
                     increments[key].append(deltas[key])
-            for stats in (base,probe):
-                sufficient &= all(window_complete(1000, s) for s in stats["segments"])
-            sufficient &= all(s["attached_after_load"] and s["session"]["captured"] > 0 for s in probe["segments"])
+            segment, = probe["segments"]
+            session = segment["session"]
+            # Any early end (event budget, TTL, drops, protection) makes the pair insufficient. The agent
+            # notices a spent budget only at its next poll, so "still attached" alone is not enough: the
+            # session must end by our cancel, with budget left and no drops.
+            pair_ok = (window_complete(1000, base["segments"][0]) and window_complete(1000, segment)
+                       and segment["attached_after_load"] and session["reason"] == "cancelled"
+                       and 0 < session["captured"] < MAX_EVENTS and session["dropped"] == 0)
+            sufficient &= pair_ok
             emit("PAIR", {"pair":pair,"increase_percent":deltas,
-                          "absolute_cpu_increase_points":probe["cpu_percent"]-base["cpu_percent"]})
+                          "absolute_cpu_increase_points":probe["cpu_percent"]-base["cpu_percent"],
+                          "achieved_hz":{"baseline":base["achieved_hz"],"probed":probe["achieved_hz"]},
+                          "captured":session["captured"],"dropped":session["dropped"],"stop_reason":session["reason"],
+                          "attached_for_whole_window":segment["attached_after_load"],"sufficient":pair_ok})
         summary = {k:{"median":statistics.median(v),"worst":max(v)} for k,v in increments.items() if v}
         emit("PAIRED_SUMMARY", {"requested_traffic_and_attachment":sufficient,"increase_percent":summary,
-                                "warmup_seconds":WARMUP_SECONDS,
-                                "sample_windows":"six consecutive budgeted 5s windows per side; gaps logged"})
-        covered_single_session = single_session(live)
-        extended_single_session(live)
+                                "warmup_seconds":WARMUP_SECONDS,"pairs":PAIRS,"window_seconds":WINDOW_SECONDS,
+                                "session_ttl_seconds":SESSION_TTL_SECONDS,"sample_percent":SAMPLE_PERCENT,
+                                "max_events":MAX_EVENTS,"offered_hz":1000,
+                                "sample_windows":"one uninterrupted session per probed side, attached before the window"})
 
         def bpf_objects():
             return {kind:{entry["id"] for entry in json.loads(subprocess.check_output(["bpftool","-j",kind,"show"]))}
@@ -248,10 +201,11 @@ def main():
         if not clean:
             raise RuntimeError("stress run retained kernel resources")
         limits = {"cpu_percent":5, "p95_ns":5, "p99_ns":10}
-        thresholds = {key: len(increments[key]) == 5 and max(increments[key]) <= limit for key,limit in limits.items()}
+        thresholds = {key: len(increments[key]) == PAIRS and max(increments[key]) <= limit
+                      for key,limit in limits.items()}
         emit("PERFORMANCE_GATE", {"thresholds":thresholds,"traffic_and_attachment":sufficient,
-             "single_uninterrupted_30s_session":"covered" if covered_single_session else "coverage_unverified","guest_hardware":os.uname().machine})
-        if not covered_single_session or not sufficient or not all(thresholds.values()):
+                                  "guest_hardware":os.uname().machine})
+        if not sufficient or not all(thresholds.values()):
             raise SystemExit(1)
 
 

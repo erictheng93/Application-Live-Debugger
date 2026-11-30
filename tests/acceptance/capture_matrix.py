@@ -61,7 +61,7 @@ def main():
     print("MERGE_GUARD erased and retained aliases rejected before attachment", flush=True)
     markers = {line.rsplit("// ", 1)[-1]: number for number, line in
                enumerate(Path("scope_fixture.rs").read_text().splitlines(), 1) if "// " in line}
-    shadowing = [({**ENTRY, "function": "scoped", "variable": "key",
+    shadowing = [({**ENTRY, "function": "scoped", "variable": "level",
                    "location": {"kind": "source_line", "line": markers[mark]}}, delta) for mark, delta in (("inner", 3), ("outer", 5))]
     with Live(fixture="./scopes", fields=[f for f, _ in shadowing]) as live:
         for field, delta in shadowing:
@@ -69,7 +69,7 @@ def main():
             assert [live.hit(n) for n in range(5)] == [f"{n},{n-50},{17*n-847}" for n in range(5)]
             final = live.wait(session)
             assert [e["result"] for e in final["events"]] == [{"status": "captured", "value": n + delta} for n in range(5)], final
-    print("SHADOW_GUARD inner and outer `key` bindings captured their known values", flush=True)
+    print("SHADOW_GUARD inner and outer `level` bindings captured their known values", flush=True)
     unwind = {**RETURN, "function": "maybe_unwind"}
     entry = {**ENTRY, "function": "maybe_unwind", "variable": "value"}
     with Live(fixture="./unwind", fields=[unwind, entry]) as live:

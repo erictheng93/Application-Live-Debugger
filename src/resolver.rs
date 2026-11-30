@@ -768,20 +768,23 @@ impl Artifact<'_> {
         }
         // Another concrete function DIE covering any of this code is an alias whose
         // calls would be attributed to the requested name.
+        // A second full walk; it gets its own budget so large binaries are not refused for it.
+        let mut alias_budget = 2_000_000;
         let mut units = dwarf.units();
         while let Some(other) = units.next().map_err(dwarf_err)? {
             let same_unit = other.offset() == header.offset();
             let other = dwarf.unit(other).map_err(dwarf_err)?;
             let mut entries = other.entries();
             while let Some(die) = entries.next_dfs().map_err(dwarf_err)? {
-                spend(&mut budget)?;
+                spend(&mut alias_budget)?;
                 if die.tag() != g::DW_TAG_subprogram || (same_unit && die.offset() == offset) {
                     continue;
                 }
                 let mut it = dwarf.die_ranges(&other, die).map_err(dwarf_err)?;
                 while let Some(r) = it.next().map_err(dwarf_err)? {
-                    spend(&mut budget)?;
-                    if r.begin < body.end && body.start < r.end {
+                    spend(&mut alias_budget)?;
+                    // low_pc 0 marks a subprogram the linker garbage-collected, not code at 0.
+                    if r.begin != 0 && r.begin < body.end && body.start < r.end {
                         return Err("ambiguous_symbol");
                     }
                 }
@@ -848,6 +851,14 @@ impl Artifact<'_> {
         }
         let states = frames(&insns, body.start, &mut budget)?;
 
+        // Only rustc opens a new lexical block at each binding. C and C++ blocks start
+        // before a block-scoped declaration, so their PC ranges cannot decide shadowing.
+        let rust = unit
+            .entries()
+            .next_dfs()
+            .map_err(dwarf_err)?
+            .and_then(|cu| cu.attr_value(g::DW_AT_language))
+            == Some(A::Language(g::DW_LANG_Rust));
         let mut entries = unit.entries_at_offset(offset).map_err(dwarf_err)?;
         let root = entries
             .next_dfs()
@@ -909,6 +920,9 @@ impl Artifact<'_> {
             let Some(inner) = live.iter().max_by_key(|(_, chain)| chain.len()) else {
                 return Ok(None);
             };
+            if !rust && live.len() > 1 {
+                return Err("ambiguous_symbol");
+            }
             for (other, chain) in &live {
                 if *other != inner.0
                     && (chain.len() >= inner.1.len()
@@ -943,6 +957,16 @@ impl Artifact<'_> {
         let unestablished = std::cell::Cell::new(false);
         let evaluate = |target: g::UnitOffset, pc: u64| -> Result<Option<Resolution>> {
             let die = unit.entry(target).map_err(dwarf_err)?;
+            // A variable cannot be read on or before the line that declares it.
+            if let Some(line) = line
+                && die.attr_value(g::DW_AT_decl_file) == function.attr_value(g::DW_AT_decl_file)
+                && die
+                    .attr_value(g::DW_AT_decl_line)
+                    .and_then(|v| v.udata_value())
+                    .is_some_and(|decl| line <= decl)
+            {
+                return Err("unavailable");
+            }
             // Locals are uninitialized at entry; stack homes are written by the prologue.
             let entry_local = pc == body.start && die.tag() != g::DW_TAG_formal_parameter;
             let loc = die.attr_value(g::DW_AT_location);
@@ -959,17 +983,6 @@ impl Artifact<'_> {
                 Operand::Constant(scalar_constant(value, value_type, byte_width)?)
             } else {
                 let expr = match loc.ok_or("optimized_out")? {
-                    // A home valid for the whole scope holds the value only after
-                    // its declaration line has run.
-                    A::Exprloc(_)
-                        if line.is_some()
-                            && die
-                                .attr_value(g::DW_AT_decl_line)
-                                .and_then(|v| v.udata_value())
-                                == line =>
-                    {
-                        return Ok(None);
-                    }
                     A::Exprloc(expr) => expr,
                     loc => {
                         let mut iter = dwarf
