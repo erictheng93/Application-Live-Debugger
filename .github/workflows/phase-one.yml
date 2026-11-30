@@ -2,6 +2,7 @@ name: Phase 1 verification
 on:
   pull_request:
   push:
+    branches-ignore: [experiment/direct-uprobe-floor]
   workflow_dispatch:
 
 permissions:

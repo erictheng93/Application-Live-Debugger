@@ -24,6 +24,8 @@ def process_usage(pid):
 
 
 def process_groups(live):
+    if live.agent is None:
+        return ([live.fixture.pid], [])
     # The watchdog belongs to the measured agent. Resolver workers finish before attach.
     children = {int(pid) for path in Path(f"/proc/{live.agent.pid}/task").glob("*/children")
                 for pid in path.read_text().split()}
@@ -135,7 +137,7 @@ def workload(live, rate, windows, attached, pair, batch_size=1):
     emit("LATENCY_RAW", {"pair": pair, "attached": attached, "rate": rate, "count":len(all_samples),
                          "format":"uint64le-ns+zlib+base64",
                          "samples":base64.b64encode(zlib.compress(all_samples.tobytes())).decode()})
-    if (exit_status := live.agent.poll()) is not None:
+    if live.agent is not None and (exit_status := live.agent.poll()) is not None:
         raise RuntimeError(f"agent exited during {pair}: {exit_status}")
     return stats
 
@@ -152,14 +154,28 @@ WINDOW_SECONDS = 29
 MAX_EVENTS = 100
 
 
+# Frozen candidate for the first physical-host baseline. Never select it from probed results.
+REFERENCE_ITERATIONS = 50_000
+PROPOSED_CPU_LIMIT_US = 5.0
+
+
+def cpu_us_per_hit(workload, clock_ticks):
+    spans = workload["segments"]
+    ticks = sum(sum(s["cpu_ticks"]) for s in spans)
+    return 1_000_000 * ticks / clock_ticks / sum(s["hits"] for s in spans)
+
+
 def window_complete(rate, segment):
     """Requested count sent and the offered rate sustained within 1% (a real shortfall, not a loop artefact)."""
     return segment["hits"] == segment["requested_hits"] and segment["hits"] / segment["elapsed"] >= 0.99 * rate
 
 
 def main():
+    mode = os.environ.get("ALD_PERFORMANCE_MODE", "release")
+    if mode not in ("hosted", "release"):
+        raise ValueError("unknown performance mode")
     jit = Path("/proc/sys/net/core/bpf_jit_enable")
-    emit("ENV", {"bpf_jit_enable":jit.read_text().strip() if jit.exists() else None,"kernel":os.uname().release,"arch":os.uname().machine,
+    emit("ENV", {"performance_mode":mode,"reference_iterations":REFERENCE_ITERATIONS,"proposed_cpu_limit_us":PROPOSED_CPU_LIMIT_US,"bpf_jit_enable":jit.read_text().strip() if jit.exists() else None,"kernel":os.uname().release,"arch":os.uname().machine,
          "cpu":next(s for s in Path("/proc/cpuinfo").read_text().splitlines() if s.startswith("model name")),
          "toolchain":Path("toolchain.txt").read_text(),
          "bpf":subprocess.check_output(["bpftool","version"],text=True).strip(),
@@ -167,8 +183,9 @@ def main():
          "clock_ticks_per_second":os.sysconf("SC_CLK_TCK"),"cpu_groups":["fixture","agent and watchdog"],
          "sample_percent":SAMPLE_PERCENT,"warmup_seconds":WARMUP_SECONDS,"optimization":"release opt-level=3 debuginfo=2 strip=none"})
     increments = {key: [] for key in ("cpu_percent", "p95_ns", "p99_ns")}
+    extra_costs = []
     sufficient = True
-    with Live(sample=SAMPLE_PERCENT) as live:
+    with Live(sample=SAMPLE_PERCENT, fixture_args=("--work-iterations", str(REFERENCE_ITERATIONS))) as live:
         # A just-detached probe can still be visible while kernel reclamation finishes.
         # Take the baseline before warm-up or any measurement creates a probe.
         objects = bpf_objects()
@@ -198,13 +215,16 @@ def main():
                        and segment["attached_after_load"] and session["reason"] == "cancelled"
                        and 0 < session["captured"] < MAX_EVENTS and session["dropped"] == 0)
             sufficient &= pair_ok
-            emit("PAIR", {"pair":pair,"increase_percent":deltas,
+            baseline_us = cpu_us_per_hit(base, os.sysconf("SC_CLK_TCK"))
+            extra_us = cpu_us_per_hit(probe, os.sysconf("SC_CLK_TCK")) - baseline_us
+            extra_costs.append(extra_us)
+            emit("PAIR", {"baseline_cpu_us_per_hit":baseline_us, "extra_cpu_us_per_hit":extra_us,"pair":pair,"increase_percent":deltas,
                           "absolute_cpu_increase_points":probe["cpu_percent"]-base["cpu_percent"],
                           "achieved_hz":{"baseline":base["achieved_hz"],"probed":probe["achieved_hz"]},
                           "captured":session["captured"],"dropped":session["dropped"],"stop_reason":session["reason"],
                           "attached_for_whole_window":segment["attached_after_load"],"sufficient":pair_ok})
         summary = {k:{"median":statistics.median(v),"worst":max(v)} for k,v in increments.items() if v}
-        emit("PAIRED_SUMMARY", {"requested_traffic_and_attachment":sufficient,"increase_percent":summary,
+        emit("PAIRED_SUMMARY", {"extra_cpu_us_per_hit":{"median":statistics.median(extra_costs),"worst":max(extra_costs)},"requested_traffic_and_attachment":sufficient,"increase_percent":summary,
                                 "warmup_seconds":WARMUP_SECONDS,"pairs":PAIRS,"window_seconds":WINDOW_SECONDS,
                                 "session_ttl_seconds":SESSION_TTL_SECONDS,"sample_percent":SAMPLE_PERCENT,
                                 "max_events":MAX_EVENTS,"offered_hz":1000,
@@ -227,14 +247,15 @@ def main():
                 print(subprocess.check_output(["bpftool", kind, "show"], text=True), flush=True)
             print("agent exit status", live.agent.poll(), flush=True)
             raise RuntimeError("stress run retained kernel resources")
-        if (exit_status := live.agent.poll()) is not None:
+        if live.agent is not None and (exit_status := live.agent.poll()) is not None:
             raise RuntimeError(f"agent exited before performance gate: {exit_status}")
         limits = {"cpu_percent":5, "p95_ns":5, "p99_ns":10}
         thresholds = {key: len(increments[key]) == PAIRS and max(increments[key]) <= limit
                       for key,limit in limits.items()}
-        emit("PERFORMANCE_GATE", {"thresholds":thresholds,"traffic_and_attachment":sufficient,
+        absolute_ok = max(extra_costs) < PROPOSED_CPU_LIMIT_US
+        emit("PERFORMANCE_GATE", {"absolute_cpu_cost_ok":absolute_ok,"thresholds":thresholds,"traffic_and_attachment":sufficient,
                                   "guest_hardware":os.uname().machine})
-        if not sufficient or not all(thresholds.values()):
+        if not sufficient or (mode == "release" and not (all(thresholds.values()) and absolute_ok)):
             raise SystemExit(1)
 
 

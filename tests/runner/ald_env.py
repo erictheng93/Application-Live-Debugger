@@ -4,7 +4,7 @@ import json
 import os
 from pathlib import Path
 
-WORK = Path("/work")
+WORK = Path.cwd()
 
 
 def sha256(path):

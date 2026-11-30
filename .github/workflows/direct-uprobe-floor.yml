@@ -1,0 +1,41 @@
+name: Direct count-only uprobe experiment
+on:
+  push:
+    branches: [experiment/direct-uprobe-floor]
+
+permissions:
+  contents: read
+
+jobs:
+  floor:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      ALD_RUNNER_MODE: direct
+      ALD_PERFORMANCE_MODE: hosted
+      CARGO_TERM_COLOR: never
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install fixture and parser toolchains
+        run: |
+          rustup toolchain install 1.99.0 --profile minimal --component llvm-tools-preview --target x86_64-unknown-linux-musl
+          rustup toolchain install nightly-2026-09-28 --profile minimal --target x86_64-unknown-linux-musl
+      - name: Compare count-only uprobe with no probe on the hosted kernel
+        run: |
+          mkdir -p target/release-evidence
+          tests/acceptance/run-benchmark.sh trap_floor > target/release-evidence/direct-trap-floor.log 2>&1 || {
+            tail -30 target/release-evidence/direct-trap-floor.log | cut -c1-1000
+            exit 1
+          }
+          grep -E '^(ALD_ENV|FLOOR_ENV|TRAP_PAIR|TRAP_SUMMARY) ' target/release-evidence/direct-trap-floor.log
+      - name: Retain paired samples and provenance
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: direct-count-only-floor
+          path: target/release-evidence/direct-trap-floor.log
