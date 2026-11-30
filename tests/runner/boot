@@ -1,0 +1,19 @@
+#!/bin/sh
+set -eu
+set -o pipefail
+cd /tmp
+mkdir work
+cp -R /payload/. work/
+find work -print0 | cpio --null -o -H newc | gzip -1 > payload.cpio.gz
+cat /guest.cpio.gz payload.cpio.gz > initramfs
+accel=${ALD_ACCEL:-tcg}
+cpu=max
+if [ "$accel" = kvm ]; then cpu=host; fi
+echo "QEMU accelerator: $accel"
+timeout "${ALD_TIMEOUT:-300}" qemu-system-x86_64 -accel "$accel" -cpu "$cpu" -smp 2 -m 1536 \
+    -nodefaults -display none -monitor none -serial stdio -no-reboot -nic none \
+    -kernel /kernel -initrd initramfs -append 'console=ttyS0 quiet panic=1 rdinit=/init' | tee serial.log
+status=$(tr -d '\r' < serial.log | sed -n 's/^ALD_GUEST_EXIT=\([0-9][0-9]*\)$/\1/p' | tail -1)
+test -n "$status" && exit "$status"
+echo "Guest exited without reporting its status" >&2
+exit 1

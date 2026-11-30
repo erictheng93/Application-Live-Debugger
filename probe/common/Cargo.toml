@@ -1,0 +1,11 @@
+[package]
+name = "ald-probe-wire"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+host = ["dep:aya"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+aya = { version = "=0.16.0", optional = true }

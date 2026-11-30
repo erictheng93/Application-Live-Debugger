@@ -1,0 +1,308 @@
+//! Linux host-side binding of a per-boot approval to one executing process image.
+#![cfg(target_os = "linux")]
+
+use crate::artifact::{Artifact, ArtifactId, BuildEvidence, MAX_ELF_BYTES};
+use perf_event_open_sys::{bindings as perf, perf_event_open};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::{self, File},
+    io::{self, Read},
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::fs::MetadataExt,
+    },
+    path::{Path, PathBuf},
+    ptr,
+};
+
+type Result<T> = std::result::Result<T, &'static str>;
+
+/// Issued by the host administrator and never accepted from diagnostic clients.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Approval {
+    pub boot_id: String,
+    pub pid: u32,
+    pub uid: u32,
+    pub start_time_ticks: u64,
+    pub artifact: ArtifactId,
+    #[serde(default)]
+    pub build_evidence: Option<BuildEvidence>,
+}
+
+/// Held for the full lifetime of a registration, including any active probes.
+pub struct Target {
+    approval: Approval,
+    process: File,
+    executable: File,
+    bytes: Vec<u8>,
+    exec_marker: ExecMarker,
+}
+
+impl Target {
+    pub fn register(approval: Approval) -> Result<Self> {
+        if approval.pid == 0 || approval.pid > i32::MAX as u32 {
+            return Err("unauthorized");
+        }
+        if fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .map_err(proc_error)?
+            .trim_end()
+            != approval.boot_id
+        {
+            return Err("unauthorized");
+        }
+        let process = File::open(format!("/proc/{}", approval.pid)).map_err(proc_error)?;
+        let dir = fd_path(&process);
+        check_process(&dir, &approval)?;
+        // The marker latches exec even if the task executes the same inode again.
+        let exec_marker = ExecMarker::open(approval.pid)?;
+        let executable = File::open(dir.join("exe")).map_err(proc_error)?;
+        let metadata = executable.metadata().map_err(proc_error)?;
+        if !metadata.is_file() || metadata.len() > MAX_ELF_BYTES as u64 {
+            return Err("artifact_too_large");
+        }
+        let mut bytes = Vec::new();
+        (&executable)
+            .take(MAX_ELF_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(proc_error)?;
+        Artifact::parse_approved(&bytes, &approval.artifact)?;
+        let target = Self {
+            approval,
+            process,
+            executable,
+            bytes,
+            exec_marker,
+        };
+        target.revalidate_for_attach()?;
+        Ok(target)
+    }
+
+    /// Call around attach, before exposing any result, and from the session watchdog.
+    pub fn revalidate(&self) -> Result<()> {
+        let dir = fd_path(&self.process);
+        check_process(&dir, &self.approval)?;
+        let current = fs::metadata(dir.join("exe")).map_err(proc_error)?;
+        let pinned = self.executable.metadata().map_err(proc_error)?;
+        if (current.dev(), current.ino()) != (pinned.dev(), pinned.ino()) {
+            return Err("build_mismatch");
+        }
+        self.exec_marker.check()
+    }
+
+    /// The kernel credential-change hook must be installed before the final call.
+    /// Threads inherit credentials; a previously altered sibling may differ from the leader.
+    pub fn revalidate_for_attach(&self) -> Result<()> {
+        self.revalidate()?;
+        let task_dir = fd_path(&self.process).join("task");
+        let before = thread_ids(&task_dir)?;
+        for tid in &before {
+            check_owner(
+                &fs::read(task_dir.join(tid.to_string()).join("status")).map_err(proc_error)?,
+                &self.approval,
+            )?;
+        }
+        if before != thread_ids(&task_dir)? {
+            return Err("target_unavailable");
+        }
+        self.revalidate()
+    }
+
+    pub fn approval(&self) -> &Approval {
+        &self.approval
+    }
+    pub fn executable(&self) -> &File {
+        &self.executable
+    }
+    pub fn executable_path(&self) -> PathBuf {
+        fd_path(&self.executable)
+    }
+    pub fn artifact_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+fn fd_path(file: &File) -> PathBuf {
+    format!("/proc/self/fd/{}", file.as_raw_fd()).into()
+}
+
+fn proc_error(err: io::Error) -> &'static str {
+    match err.raw_os_error() {
+        Some(libc::ENOENT | libc::ESRCH) => "target_exited",
+        Some(libc::EACCES | libc::EPERM) => "unauthorized",
+        _ => "target_unavailable",
+    }
+}
+
+fn start_ticks(stat: &[u8]) -> Result<u64> {
+    // comm is arbitrary bytes and may contain spaces, newlines and right parentheses.
+    let close = stat
+        .iter()
+        .rposition(|b| *b == b')')
+        .ok_or("target_unavailable")?;
+    let tail = std::str::from_utf8(&stat[close + 1..]).map_err(|_| "target_unavailable")?;
+    let mut fields = tail.split_ascii_whitespace();
+    match fields.next() {
+        Some("Z" | "X" | "x") => return Err("target_exited"),
+        None => return Err("target_unavailable"),
+        _ => {}
+    }
+    // The tail starts at field 3 (state). starttime is field 22.
+    fields
+        .nth(18)
+        .and_then(|n| n.parse().ok())
+        .ok_or("target_unavailable")
+}
+
+fn check_process(dir: &Path, approval: &Approval) -> Result<()> {
+    if start_ticks(&fs::read(dir.join("stat")).map_err(proc_error)?)? != approval.start_time_ticks {
+        return Err("target_exited");
+    }
+    let status = fs::read(dir.join("status")).map_err(proc_error)?;
+    check_owner(&status, approval)
+}
+
+fn thread_ids(dir: &Path) -> Result<Vec<u32>> {
+    let mut tids = Vec::new();
+    for entry in fs::read_dir(dir).map_err(proc_error)? {
+        if tids.len() == 4096 {
+            return Err("quota_exceeded");
+        }
+        let tid = entry
+            .map_err(proc_error)?
+            .file_name()
+            .to_str()
+            .and_then(|v| v.parse().ok())
+            .ok_or("target_unavailable")?;
+        tids.push(tid);
+    }
+    if tids.is_empty() {
+        return Err("target_exited");
+    }
+    tids.sort_unstable();
+    Ok(tids)
+}
+
+fn check_owner(status: &[u8], approval: &Approval) -> Result<()> {
+    let field = |key: &[u8]| {
+        status
+            .split(|b| *b == b'\n')
+            .find_map(|line| line.strip_prefix(key))
+            .and_then(|v| std::str::from_utf8(v).ok())
+    };
+    if field(b"Tgid:").and_then(|v| v.trim().parse::<u32>().ok()) != Some(approval.pid) {
+        return Err("unauthorized");
+    }
+    let mut ids = field(b"Uid:")
+        .ok_or("unauthorized")?
+        .split_ascii_whitespace();
+    for _ in 0..4 {
+        if ids.next().and_then(|v| v.parse::<u32>().ok()) != Some(approval.uid) {
+            return Err("unauthorized");
+        }
+    }
+    if ids.next().is_some() {
+        return Err("unauthorized");
+    }
+    Ok(())
+}
+
+// perf removes this task-scoped event on exec (including identical-image exec)
+// or task exit. Its disabled dummy counter collects no process values.
+struct ExecMarker {
+    event: File,
+    mapping: usize,
+    length: usize,
+}
+
+impl ExecMarker {
+    fn open(pid: u32) -> Result<Self> {
+        let mut attr = perf::perf_event_attr {
+            type_: perf::PERF_TYPE_SOFTWARE,
+            size: size_of::<perf::perf_event_attr>() as u32,
+            config: perf::PERF_COUNT_SW_DUMMY.into(),
+            ..Default::default()
+        };
+        attr.set_disabled(1);
+        attr.set_exclude_kernel(1);
+        attr.set_exclude_hv(1);
+        attr.set_remove_on_exec(1);
+        // SAFETY: initialized kernel ABI structure, single target PID, no group.
+        let fd = unsafe {
+            perf_event_open(
+                &mut attr,
+                pid as i32,
+                -1,
+                -1,
+                perf::PERF_FLAG_FD_CLOEXEC.into(),
+            )
+        };
+        if fd < 0 {
+            return Err(proc_error(io::Error::last_os_error()));
+        }
+        // SAFETY: successful perf_event_open yielded a newly owned file descriptor.
+        let event = unsafe { File::from_raw_fd(fd) };
+        // Without a mapping Linux 6.6 reports POLLHUP even for a live counter.
+        // SAFETY: no pointer arguments and _SC_PAGESIZE is a valid selector.
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        let length = usize::try_from(page_size)
+            .ok()
+            .filter(|n| *n > 0)
+            .ok_or("target_unavailable")?;
+        // SAFETY: the kernel selects an address for this read-only metadata page.
+        let mapping = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                length,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                event.as_raw_fd(),
+                0,
+            )
+        };
+        if mapping == libc::MAP_FAILED {
+            return Err(proc_error(io::Error::last_os_error()));
+        }
+        Ok(Self {
+            event,
+            mapping: mapping as usize,
+            length,
+        })
+    }
+
+    fn check(&self) -> Result<()> {
+        let mut fd = libc::pollfd {
+            fd: self.event.as_raw_fd(),
+            events: 0,
+            revents: 0,
+        };
+        // SAFETY: fd is a valid writable pollfd, the timeout is nonblocking.
+        match unsafe { libc::poll(&mut fd, 1, 0) } {
+            0 => Ok(()),
+            1 if fd.revents & libc::POLLHUP != 0 => Err("target_exited"),
+            _ => Err("target_unavailable"),
+        }
+    }
+}
+
+impl Drop for ExecMarker {
+    fn drop(&mut self) {
+        // SAFETY: this exact mapping is owned by this guard and was never dereferenced.
+        unsafe {
+            libc::munmap(self.mapping as *mut _, self.length);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stat_parses_opaque_comm_and_rejects_zombies() {
+        let mut stat = b"1 (x) \xff\n()".to_vec();
+        stat.extend_from_slice(b" S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 987 0");
+        assert_eq!(start_ticks(&stat), Ok(987));
+        assert_eq!(start_ticks(b"1 (x) Z"), Err("target_exited"));
+    }
+}

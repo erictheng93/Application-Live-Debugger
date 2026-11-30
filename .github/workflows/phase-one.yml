@@ -1,0 +1,70 @@
+name: Phase 1 verification
+on:
+  pull_request:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust toolchains and BPF linker
+        run: |
+          rustup toolchain install 1.99.0 --profile minimal --component rustfmt,clippy,llvm-tools-preview --target x86_64-unknown-linux-musl
+          rustup toolchain install nightly-2026-09-28 --profile minimal --component rust-src,clippy --target x86_64-unknown-linux-musl
+          linker="$RUNNER_TEMP/bpf-linker.tar.zst"
+          curl --fail --location --retry 3 -o "$linker" https://github.com/aya-rs/bpf-linker/releases/download/v0.13.0/bpf-linker-x86_64-unknown-linux-musl.tar.zst
+          echo "0e9b2b30f68898177f1cb6f0ecbfa909a82479473a49a0ef66529fd088e3e410  $linker" | sha256sum -c -
+          tar --zstd -xf "$linker" -C "$HOME/.cargo/bin" bpf-linker
+          bpf-linker --version
+      - name: Format, lint and test
+        run: |
+          cargo fmt --check
+          cargo fmt --manifest-path probe/Cargo.toml --all --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path probe/Cargo.toml --all-targets -- -D warnings
+          AYA_BPF_TARGET_ARCH=x86_64 CARGO_TARGET_BPFEL_UNKNOWN_NONE_RUSTFLAGS="-C target-cpu=v3" cargo +nightly-2026-09-28 clippy --locked -Z build-std=core --manifest-path probe/Cargo.toml --target bpfel-unknown-none --release -p ald-ebpf -- -D warnings
+          cargo test --locked
+          cargo test --locked --manifest-path probe/Cargo.toml
+      - name: Audit dependencies and generate SBOMs
+        run: |
+          cargo install --locked cargo-audit --version 0.22.2
+          cargo install --locked cargo-deny --version 0.22.2
+          cargo install --locked cargo-cyclonedx --version 0.5.10
+          scripts/release/supply-chain.sh
+      - name: Verify release fixtures and live capture
+        run: |
+          mkdir -p target/release-evidence
+          scripts/release/target-identity.sh 2>&1 | tee target/release-evidence/identity.log
+          cargo build --locked --release --bin ald-artifact
+          python3 tests/parser_properties.py target/release/ald-artifact 2>&1 | tee target/release-evidence/parser-properties.log
+          tests/parser-guard.sh 2>&1 | tee target/release-evidence/parser.log
+          probe/check-kernel.sh 2>&1 | tee target/release-evidence/probes.log
+          tests/acceptance/build-matrix.sh live 2>&1 | tee target/release-evidence/matrix.log
+          tests/locations/run.sh 2>&1 | tee target/release-evidence/locations.log
+          tests/protection/run.sh 2>&1 | tee target/release-evidence/protection.log
+          tests/agent-control.sh 2>&1 | tee target/release-evidence/control.log
+          tests/session-e2e.sh 2>&1 | tee target/release-evidence/e2e.log
+      - name: Validate release checksums
+        run: scripts/release/checksums.sh
+      - name: Verify sustained stress and ring pressure
+        run: tests/acceptance/run-benchmark.sh stress 2>&1 | tee target/release-evidence/stress.log
+      - name: Measure the release performance gate
+        run: tests/acceptance/run-benchmark.sh 2>&1 | tee target/release-evidence/benchmark.log
+      - name: Retain verification evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: phase-one-verification
+          path: target/release-evidence/
+          if-no-files-found: warn

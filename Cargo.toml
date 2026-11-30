@@ -1,0 +1,36 @@
+[package]
+name = "application-live-debugger"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "ald-fixture"
+path = "fixtures/synchronous.rs"
+
+[profile.release]
+debug = 2
+strip = "none"
+
+[dependencies]
+gimli = { version = "0.34.0", default-features = false, features = ["read", "std"] }
+hex = "0.4.3"
+iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder"] }
+libc = "0.2.191"
+object = { version = "0.41.0", default-features = false, features = ["read", "elf", "std"] }
+regex = "1.13.2"
+rmcp = { version = "3.12.0", features = ["server", "transport-io"] }
+rustc-demangle = "0.1.28"
+schemars = "1"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.10.9"
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "net", "io-util", "time", "sync"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+perf-event-open-sys = "7.1.0"
+ald-probe = { path = "probe/host" }
+
+[[bin]]
+name = "ald-types"
+path = "fixtures/types.rs"

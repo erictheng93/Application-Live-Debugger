@@ -1,0 +1,38 @@
+{
+  "docker_context": "orbstack",
+  "docker_kernel": "aarch64 7.2.12-orbstack-00394-gbecdd6130068",
+  "machine_uname": "Linux ald-phase1-amd64 7.2.12-orbstack-00394-gbecdd6130068 #1 SMP PREEMPT Thu Oct 22 22:17:17 UTC 2026 x86_64 Linux",
+  "machine_fixture_truth": {
+    "exit": 0,
+    "stdout": "Matched 101 fixture outputs",
+    "stderr": ""
+  },
+  "machine_release_resolution": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "resolver_unavailable"
+  },
+  "machine_agent_check": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "unsupported_kernel"
+  },
+  "kernel_btf_sha256": "920c6b9f69f63ed7c3f5d3b8d666b8fd7d337d97a8e3e43b7c9df6b65aa68bcd",
+  "kernel_pt_regs_bytes": 320,
+  "kernel_registers": [
+    "orig_x0",
+    "syscallno",
+    "user_pt_regs.pstate"
+  ],
+  "machine": "ald-phase1-amd64",
+  "machine_artifact_id": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "resolver_unavailable"
+  },
+  "binary_sha256": {
+    "ald-agent": "0319fe7b3f3def0061fc297744032a5c91179978d9b22c0c6868b95c052b5153",
+    "ald-fixture": "9ac8568336d9698898e808d94f586c3dc324e685cc2b0c3bc3c6ccca1debe8bc",
+    "ald-artifact": "4e0073505b5102a13f117f4dab0e4b9d72a6459ad19b0eab8a82b914376c8324"
+  }
+}

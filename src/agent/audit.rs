@@ -1,0 +1,183 @@
+//! Privileged operation receipts and bounded, coalesced policy denials.
+use super::{MAX_SESSIONS, Result};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    fs::{self, File, OpenOptions},
+    io::Write,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, mpsc},
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+const ROTATE_BYTES: u64 = 4 * 1024 * 1024;
+// At most 128 live or pending sessions. One bounded final receipt per
+// session can still be recorded when admission reaches the archive limit.
+const CLOSE_RECORD_BYTES: u64 = 4096;
+const CLOSE_RESERVE: u64 = MAX_SESSIONS as u64 * CLOSE_RECORD_BYTES;
+const ACK_TIMEOUT: Duration = Duration::from_secs(1);
+type Counts = BTreeMap<(u32, &'static str), u64>;
+type Receipt = mpsc::Sender<Result<()>>;
+
+pub(super) struct Audit {
+    operations: mpsc::SyncSender<(Value, Receipt)>,
+    denials: Arc<Mutex<Counts>>,
+    policy: String,
+}
+
+impl Audit {
+    pub fn open(dir: PathBuf, policy: String) -> Result<Self> {
+        let (operations, records) = mpsc::sync_channel::<(Value, Receipt)>(MAX_SESSIONS * 2);
+        let operation_dir = dir.clone();
+        thread::Builder::new()
+            .name("ald-audit".into())
+            .spawn(move || {
+                for (record, receipt) in records {
+                    let _ = receipt.send(append(&operation_dir, "audit", record));
+                }
+            })
+            .map_err(|_| "audit_failed")?;
+        let denials = Arc::new(Mutex::new(Counts::new()));
+        let pending = Arc::downgrade(&denials);
+        let denial_policy = policy.clone();
+        thread::Builder::new()
+            .name("ald-denials".into())
+            .spawn(move || {
+                loop {
+                    thread::sleep(Duration::from_secs(1));
+                    let Some(shared) = pending.upgrade() else {
+                        break;
+                    };
+                    let Ok(mut guard) = shared.lock() else { break };
+                    let counts = std::mem::take(&mut *guard);
+                    drop(guard);
+                    if counts.is_empty() {
+                        continue;
+                    }
+                    let rows: Vec<_> = counts.iter().map(|((actor, reason), count)| {
+                        json!({"actor":actor, "result":reason, "count":count})
+                    }).collect();
+                    if append(
+                        &dir,
+                        "denials",
+                        json!({"policy":denial_policy,"denials":rows}),
+                    )
+                    .is_err()
+                    {
+                        let Ok(mut retry) = shared.lock() else { break };
+                        for (key, n) in counts {
+                            let entry = retry.entry(key).or_default();
+                            *entry = entry.saturating_add(n);
+                        }
+                    }
+                }
+            })
+            .map_err(|_| "audit_failed")?;
+        Ok(Self {
+            operations,
+            denials,
+            policy,
+        })
+    }
+
+    pub fn record(&self, actor: u32, detail: Value) -> Result<()> {
+        let (reply, recv) = mpsc::channel();
+        let record = json!({"actor":actor,"policy":self.policy,"detail":detail});
+        self.operations
+            .try_send((record, reply))
+            .map_err(|_| "audit_failed")?;
+        recv.recv_timeout(ACK_TIMEOUT).map_err(|_| "audit_failed")?
+    }
+
+    // Only configured actor UIDs and static agent error codes reach this map.
+    pub fn denied(&self, actor: u32, reason: &'static str) {
+        if let Ok(mut map) = self.denials.lock() {
+            let n = map.entry((actor, reason)).or_default();
+            *n = n.saturating_add(1);
+        }
+    }
+}
+
+fn append(dir: &Path, name: &str, record: Value) -> Result<()> {
+    let path = dir.join(format!("{name}.jsonl"));
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| "audit_failed")?
+        .as_secs();
+    let closing = matches!(
+        record.pointer("/detail/action").and_then(Value::as_str),
+        Some("stop" | "cancel")
+    );
+    let mut row = serde_json::to_vec(&json!({"time":timestamp,"record":record}))
+        .map_err(|_| "audit_failed")?;
+    row.push(b'\n');
+    if row.len() as u64 > ROTATE_BYTES || (closing && row.len() as u64 > CLOSE_RECORD_BYTES) {
+        return Err("audit_failed");
+    }
+    let mut options = OpenOptions::new();
+    options
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let mut file = options.open(&path).map_err(|_| "audit_failed")?;
+    let meta = file.metadata().map_err(|_| "audit_failed")?;
+    if !meta.is_file() || meta.uid() != 0 || meta.mode() & 0o077 != 0 || meta.nlink() != 1 {
+        return Err("audit_failed");
+    }
+    let next_len = meta.len().saturating_add(row.len() as u64);
+    let archive = dir.join(format!("{name}.previous.jsonl"));
+    if name == "audit"
+        && next_len > ROTATE_BYTES - CLOSE_RESERVE
+        && archive.try_exists().map_err(|_| "audit_failed")?
+        && (!closing || next_len > ROTATE_BYTES)
+    {
+        return Err("audit_failed");
+    }
+    if next_len > ROTATE_BYTES {
+        fs::rename(&path, archive).map_err(|_| "audit_failed")?;
+        file = options
+            .create_new(true)
+            .open(path)
+            .map_err(|_| "audit_failed")?;
+    }
+    let new_file = meta.len() == 0 || next_len > ROTATE_BYTES;
+    if file.write_all(&row).is_err() {
+        // A short write on a full filesystem must not splice two JSON records.
+        file.set_len(if new_file { 0 } else { meta.len() })
+            .map_err(|_| "audit_failed")?;
+        return Err("audit_failed");
+    }
+    file.sync_data().map_err(|_| "audit_failed")?;
+    if new_file {
+        File::open(dir)
+            .and_then(|f| f.sync_all())
+            .map_err(|_| "audit_failed")?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn denials_never_wait_for_the_operation_writer() {
+        let (operations, rows) = mpsc::sync_channel(1);
+        let audit = Audit {
+            operations,
+            denials: Arc::default(),
+            policy: "test".into(),
+        };
+        thread::scope(|scope| {
+            let admission = scope.spawn(|| audit.record(7, json!({"action":"attach"})));
+            let (_, receipt) = rows.recv_timeout(ACK_TIMEOUT).unwrap();
+            audit.denied(8, "unauthorized");
+            assert_eq!(audit.denials.lock().unwrap()[&(8, "unauthorized")], 1);
+            receipt.send(Ok(())).unwrap();
+            assert_eq!(admission.join().unwrap(), Ok(()));
+        });
+    }
+}

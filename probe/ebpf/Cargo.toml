@@ -1,0 +1,15 @@
+[package]
+name = "ald-ebpf"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "ald-ebpf"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+ald-probe-wire = { path = "../common" }
+aya-ebpf = "=0.3.0"

@@ -1,0 +1,67 @@
+# Phase 1 驗收
+
+本機環境是 Apple Silicon 與 OrbStack。功能驗收在 OrbStack 內以 QEMU 開機的 x86-64 Linux 6.6.142 核心執行。另以獨立的 OrbStack amd64 machine 通過 101 筆 fixture 輸出比對。先前版本的受限解析器在此環境回報 `resolver_unavailable`。其核心 BTF 為 ARM64，`ald-agent --check-kernel` 如預期回報 `unsupported_kernel`。
+
+## 六項缺口複核
+
+| 項目 | 判定與修正 |
+| --- | --- |
+| FR-103 函式歸屬 | O3 對照檔只留下 `unused`。修正同時檢查已知同址符號，以及由可信建置提供、綁定 ELF SHA-256 的函式名稱與入口 PC。缺少可區分來源的證據時，在掛載前回覆 `ambiguous_symbol`。 |
+| FR-102／107 返回與展開 | 返回探針需要該次建置、該函式的不可展開核准。對可能展開的 fixture，驗證拒絕返回探針後仍能以入口探針觀察同一執行緒捕捉 panic 和下一次正常呼叫。原版本是否會在特定 unwinder 上 abort 仍未實證。 |
+| SEC-07 解析與驗證 | 保留原本的固定反例。每次另產生 64 組 DWARF 變異、36 個具來源真值的函式，以及 4,096 組測試 operand 界限的計畫。各測試印出可重播的 seed。 |
+| SEC-08 稽核與控制 | 拒絕計數獨立寫入。操作封存檔保存至管理員移出，空間不足時拒絕新掛載並預留結束紀錄空間。磁碟同步移出共用鎖，取消時先卸載再回報稽核結果。 |
+| SEC-06 停用 | 受保護的 `capture.disabled` 會拒絕新掛載並卸載既有探針。目標 CPU 連續兩個觀察區間超過政策上限，會停止該 PID 的擷取。CPU 指標涵蓋整個目標程序，服務延遲告警可由外部監控觸發停用。 |
+| NFR-04 壓測 | 原先的三秒測試只涵蓋短暫負載，較低層的核心測試已有獨立的 ring 滿載案例。新增持續送流、額度內更新 session、消費端背壓、恢復與物件回收測試，逐筆核對 fixture 回應。 |
+
+修補版 release agent 的 SHA-256 前綴為 `7c64b4dc`。O0–O3 的 1,300 筆成功擷取均與 fixture 真值一致且零遺失。固定案例加上本次產生的變異共 87 筆，解析 worker 全部在時限內結束，32 筆回覆明確拒絕。[掛載與函式矩陣](../tests/acceptance/evidence/gaps-matrix.serial.log.gz)、[解析器](../tests/acceptance/evidence/gaps-parser.serial.log.gz)、[產生式測試與 seed](../tests/acceptance/evidence/gaps-generated.log.gz)
+
+拒絕查詢檔案輪替後，既有操作紀錄逐位元組相同；操作封存空間受限時，已掛載的 session 仍可取消。管理員停用與持續 CPU 超限都卸載了兩個沒有命中的 session。100 次掛載與卸載後 FD、link 和 map 均回到基線。[端到端驗證](../tests/acceptance/evidence/gaps-session.serial.log.gz)、[稽核與取消](../tests/acceptance/evidence/gaps-control.serial.log.gz)、[緊急停用與 CPU 測試](../tests/acceptance/evidence/gaps-protection.serial.log.gz)
+
+NFR-04 在同一個 x86-64 Linux 6.6.142 客體以每秒 10,000 次為目標送流，包含以下三個階段。CPU 為 fixture、agent 與 watchdog 的總使用率，RSS 是兩個程序群組各自的取樣峰值。延遲從一批 20 筆提交到個別回應完成計算。
+
+| 階段 | 送流秒數 | 實際 hits/s | CPU | P95／P99 (ms) | RSS：fixture／agent 群組 (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 基線 | 30.00 | 9,999.8 | 25.10% | 2.45／4.01 | 0.25／11.03 |
+| 擷取與 session 更新 | 94.48 | 9,812.0 | 51.98% | 3.58／8.03 | 0.25／15.26 |
+| 卸載後 | 30.00 | 9,999.9 | 20.03% | 1.55／2.59 | 0.25／15.10 |
+
+擷取階段持續送流 94.48 秒，累計 30.19 秒經確認仍掛載。這些掛載區間的回應率保守下界為 7,074 次／秒。正常消費時零遺失；獨立背壓案例擷取 55 筆、遺失 45 筆，目標同期完成 2,440 筆正確回應，agent 回報 `ring_pressure`，卸載後核心物件回到基線。此為多 session 壓測，NFR-03 的單一 session 發布門檻仍待通過。[持續負載與背壓紀錄](../tests/acceptance/evidence/gaps-stress.serial.log.gz)
+
+## 功能與隔離
+
+| PRD | 驗證內容 | 可重跑的證據 |
+| --- | --- | --- |
+| FR-101、SEC-01 | 核准映像的 Build ID、SHA-256、開機識別碼、PID、啟動時間及執行緒 UID。退出、同一執行檔再次 exec、憑證變更 | `scripts/release/target-identity.sh`、`probe/check-kernel.sh` |
+| FR-102、FR-107 | 動態入口與返回、同步計時。遞迴未配對與 map 容量耗盡回報明確狀態。重複掛載 100 次後核對 FD、link、map、program | `probe/check-kernel.sh` |
+| FR-103–105、NFR-01 | 以獨立反組譯和行號表核對 ELF offset、PC 與 source line。以已知真值比對 CFI / fbreg、breg、plus_uconst、stack_value 和常數。測試同名函式、遮蔽及變數消失。實際擷取 C/Rust ABI 的入口、返回與 Release 區域變數 | `tests/acceptance/build-matrix.sh live`、`tests/locations/run.sh` |
+| FR-106、FR-111、SEC-02–04 | 正負整數、各位寬、布林、核准 C 字串、無效指標、截斷、未核准內容與 canary 在 CLI、MCP、稽核的輸出邊界 | `tests/session-e2e.sh`、`probe/check-kernel.sh` |
+| FR-108–110、SEC-05–06、NFR-02 | 版本化有限計畫、每 session 的 kernel tickets、ring drops、每程序五個探針、期限、取消、SIGKILL 與 SIGSTOP 清理 | `cargo test --manifest-path probe/Cargo.toml`、`tests/session-e2e.sh` |
+| FR-112、SEC-08 | CLI 註冊與解析、MCP stdio 工具及 Unix socket 對端 UID 驗證。解析程序停滯時可查詢與取消，稽核儲存故障時仍會卸載 | `tests/session-e2e.sh`、`tests/agent-control.sh` |
+| SEC-07、NFR-07 | 受限解析程序、格式與運算元負向測試、錯誤回應去除原始輸入、拒絕跨 UID 與任意位址 | `tests/parser-guard.sh`、`cargo test --locked`、`tests/session-e2e.sh` |
+| SEC-09、NFR-05–06 | 鎖定工具鏈、主程式與探針各自的 Cargo.lock、RustSec 與授權掃描、CycloneDX SBOM、產物雜湊 | `scripts/release/supply-chain.sh`、`scripts/release/checksums.sh`、`.github/workflows/phase-one.yml` |
+
+此次端到端測試中，30 秒 TTL 後的呼叫未產生事件，30.477 秒時已確認卸載。100 次掛載與卸載後的 FD、link、map 數量回到基準。SIGKILL 回收耗時 0.1244 秒。以 SIGSTOP 模擬 agent 卡住時，獨立 watchdog 在 3.4909 秒內回收。詳見[端到端紀錄](../tests/acceptance/evidence/e2e.serial.log.gz)。
+
+兩份 CycloneDX SBOM 分別列出 105 個 runtime 元件與 27 個 eBPF 元件。本次 RustSec 掃描回報 0 個已知漏洞，另有一項 `chrono` 停止維護的通知。授權與來源掃描均無錯誤。詳細報告可用供應鏈腳本在 `target/release-evidence/supply-chain/` 產生。
+
+## 相容性
+
+完整 DWARF、PIE、x86-64 little-endian 為本次測試組合。O1、O2、O3 均有入口、返回與原始碼行的成功案例。O0 的 stack home 在 prologue 寫入前回報 `unavailable`，同一行有多段不連續 PC 則回報 `ambiguous_location`。部署時須提供相符的核心 BTF、可用的 uprobe / kprobe PMU，以及所有可能 CPU 上的憑證撤銷監控。Phase 1 的 P1 項目中，`&str`、通用單層 `&T`、獨立符號檔、更多 CFI 規則及 LTO 組合保留至後續驗證。ARM64、非同步函式與 Web Dashboard 屬後續階段。
+
+## 先前版本的效能與發布門檻
+
+NFR-03 的 CPU、P95、P99 相對增幅上限依序為 5%、5%、10%。檢查五次配對測量、實際達成的流量與探針活躍區間。NFR-04 另記錄壓測、RSS、丟失事件與卸載後恢復。腳本會在效能驗收失敗時回傳非零狀態。完整數據的重跑方式見[效能驗收說明](../tests/acceptance/README.md)。
+
+同一份 Release agent（SHA-256 前綴 `0319fe7b`）及預編譯探針（`7c31e50d`）在本機的五組配對結果如下。CPU 欄為相對增幅，CPU 計數涵蓋 fixture、agent 與 watchdog。
+
+| 指標 | 五組中位數 | 最差一組 | PRD 上限 |
+| --- | ---: | ---: | ---: |
+| CPU | +72.71% | +76.64% | +5% |
+| P95 延遲 | +16.51% | +26.44% | +5% |
+| P99 延遲 | +62.66% | +76.18% | +10% |
+
+每秒 1,000 hits、取樣率 1% 的 30 秒負載，期望產生約 300 個取樣事件。單一 session 的硬上限為 100 個事件。配對基準將多次有界 session 的活躍區間及間隔分別記錄。單一 session 的實測須另列停止時間與原因。本次實測在 10.199 秒用完 100 個事件配額，drop 為 0。工作負載持續至 30 秒，額度用完後仍執行 19,820 次呼叫。效能門檻仍阻擋 Phase 1 發布。
+
+在相同 fixture 上，僅啟用核心 uprobe 計數的對照實驗得到 CPU 增幅中位數 72.86%，14,995 次呼叫與核心計數相符。發布版已確認使用 PID 限定的 `uprobe_multi`。這些數據描述本機模擬環境。以每秒 10,000 次為壓測目標，實測無探針約 9,999 次、插樁觀測區間約 9,073 次、卸載後約 9,990 次，檢查時核心物件已回到基準。[實測資料與產物雜湊](../tests/acceptance/evidence/results.json)
+
+此工作目錄沒有 Git 遠端。GitHub 工作流程已寫入專案。遠端 CI 執行、issue / PR 對照與負責人簽核須由具備對應專案權限的維護者完成。

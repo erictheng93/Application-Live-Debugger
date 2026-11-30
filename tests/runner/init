@@ -1,0 +1,29 @@
+#!/bin/sh
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+mount -t devtmpfs devtmpfs /dev
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+exec </dev/console >/dev/console 2>&1
+
+# Run the acceptance job as a child so PID 1 always reports the exit status.
+(
+    set -eu
+    case "$(uname -r)" in 6.6.*) ;; *) exit 1 ;; esac
+    test "$(uname -m)" = x86_64
+    uname -a
+    grep -m1 "model name" /proc/cpuinfo
+    mount -t debugfs debugfs /sys/kernel/debug
+    mount -t tracefs tracefs /sys/kernel/tracing
+    mount -t bpf bpf /sys/fs/bpf
+    test -r /sys/bus/event_source/devices/uprobe/type
+    bpftool version
+    bpftool map create /sys/fs/bpf/ald_check type array key 4 value 8 entries 1 name ald_check
+    bpftool map show pinned /sys/fs/bpf/ald_check
+    rm /sys/fs/bpf/ald_check
+    cd /work
+    if test -f run; then /bin/sh -e ./run; fi
+)
+status=$?
+echo "ALD_GUEST_EXIT=$status"
+sync
+poweroff -f

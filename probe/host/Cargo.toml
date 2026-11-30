@@ -1,0 +1,14 @@
+[package]
+name = "ald-probe"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+ald-probe-wire = { path = "../common", features = ["host"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+aya = "=0.16.0"
+aya-obj = "=0.6.0"
+btfparse = "=1.3.9"
+libc = "0.2"
