@@ -504,10 +504,13 @@ pub async fn run() -> Result<()> {
     }));
     let janitor = sessions.clone();
     tokio::spawn(async move {
+        let interval = Duration::from_secs(1);
+        let mut observer = watchdog::Observation::new(interval);
         loop {
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            tokio::time::sleep(interval).await;
+            observer.tick(std::time::Instant::now());
             if let Ok(mut entries) = janitor.entries.try_lock() {
-                if entries.live.values().any(|s| !s.healthy()) {
+                if entries.live.values().any(|s| !s.healthy(&observer)) {
                     eprintln!("agent_failed: capture poll stalled");
                     std::process::abort()
                 }

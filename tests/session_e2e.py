@@ -351,7 +351,23 @@ def run():
         print("Authorized cancellation detached the probe during an audit storage fault")
     with Live() as live:
         baseline = bpf_objects()
-        live.inspect(ENTRY)
+        session = live.inspect(ENTRY)
+        children = {int(pid) for path in Path(f"/proc/{live.agent.pid}/task").glob("*/children")
+                    for pid in path.read_text().split()}
+        watchdog, = [pid for pid in children if b"--watchdog" in Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")]
+        os.kill(watchdog, signal.SIGSTOP)
+        os.kill(live.agent.pid, signal.SIGSTOP)
+        try:
+            time.sleep(4)
+        finally:
+            # Resume the observer first so it must allow the sender time to run.
+            os.kill(watchdog, signal.SIGCONT)
+            time.sleep(0.1)
+            os.kill(live.agent.pid, signal.SIGCONT)
+        time.sleep(0.6)
+        assert live.cli("status", session)["status"] == "active"
+        assert live.hit(3) == "3,-47,-796"
+        print("Agent and active capture survived a shared 4s pause")
         begin = time.monotonic()
         os.kill(live.agent.pid, signal.SIGSTOP)
         assert live.agent.wait(timeout=5) == -signal.SIGKILL

@@ -59,11 +59,11 @@ impl Live {
     pub fn active(&self) -> bool {
         self.report.0.lock().map(|r| !r.detached).unwrap_or(true)
     }
-    pub fn healthy(&self) -> bool {
+    pub fn healthy(&self, observer: &super::watchdog::Observation) -> bool {
         self.report
             .0
             .try_lock()
-            .map(|r| r.finished.is_some() || r.last_poll.elapsed() < Duration::from_secs(3))
+            .map(|r| r.finished.is_some() || !observer.stalled(r.last_poll))
             .unwrap_or(true)
     }
     pub fn stale(&self) -> bool {
