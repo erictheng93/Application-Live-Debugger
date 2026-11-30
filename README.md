@@ -73,6 +73,6 @@ C 字串需要逐欄位授權。在 application 設定 `"public_strings": [{"fun
 
 ## 管理員停用與效能保護
 
-管理員可執行 `touch /run/ald/capture.disabled`（自訂執行目錄時替換路徑）。Agent 拒絕新的擷取；進行中的 session 每約 250 ms 檢查停用狀態，即使沒有命中也會卸載。使用 `ald status SESSION_ID` 確認 `emergency_disabled` 及 `probe_detached: true`。保留標記即可在 agent 重啟後繼續停用，移除標記允許新的擷取。外部服務監控也可由受信任的管理程序依延遲或吞吐量告警建立標記。
+管理員可執行 `touch /run/ald/capture.disabled`（自訂執行目錄時替換路徑）。Agent 拒絕新的擷取；進行中的 session 每約 250 ms 檢查停用狀態，即使沒有命中也會卸載。使用 `ald status SESSION_ID` 確認 `emergency_disabled` 及 `probe_detached: true`。卸載前已擷取的事件仍列入報告。保留標記即可在 agent 重啟後繼續停用，移除標記允許新的擷取。外部服務監控也可由受信任的管理程序依延遲或吞吐量告警建立標記。
 
-每個 application 可設定 `max_target_cpu_percent`（正整數，預設 95）。100 代表使用一個完整的 CPU 核心。進行擷取時，agent 比較目標程序全部執行緒的 CPU 時間與經過時間。連續兩個至少 250 ms 的觀測區間超過上限時，agent 以 `performance_limit` 停止該 PID 的所有擷取，並拒絕後續擷取。管理員評估工作負載並於必要時調整上限後，重啟 agent 即可解除該 PID 的鎖定。此上限衡量目標的總 CPU 使用率；探針造成的額外負擔和相對基線的延遲變化需要另外量測。執行 `tests/protection/run.sh` 可在 Linux 6.6 x86-64 fixture 上驗證停用及復原。
+每個 application 可設定 `max_target_cpu_percent`（正整數，預設 95）。100 代表使用一個完整的 CPU 核心，多執行緒目標可設定更高的值，例如 400 代表四個核心。上限須小於 100 乘以主機設定的 CPU 數，否則永遠不會觸發，政策載入會拒絕。進行擷取時，agent 比較目標程序全部執行緒的 CPU 時間與經過時間。連續兩個至少 250 ms 的觀測區間超過上限時，agent 以 `performance_limit` 停止該 PID 的所有擷取，並拒絕後續擷取。停止前已進入環狀緩衝區的事件仍會經同一遮罩流程列入報告，原因維持 `performance_limit`。管理員評估工作負載並於必要時調整上限後，重啟 agent 即可解除該 PID 的鎖定。此上限衡量目標的總 CPU 使用率；探針造成的額外負擔和相對基線的延遲變化需要另外量測。執行 `tests/protection/run.sh` 可在 Linux 6.6 x86-64 fixture 上驗證停用及復原。

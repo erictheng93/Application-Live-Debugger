@@ -32,7 +32,9 @@ def detached(live, sessions, reason, captured=0, since=None):
             report = live.cli("status", session)
             if report["probe_detached"]:
                 assert report["reason"] == reason, report
-                assert report["captured"] == captured and report["dropped"] == 0, report
+                # None: events hit before the stop must be in the report, however many.
+                assert (report["captured"] > 0 if captured is None else report["captured"] == captured), report
+                assert report["dropped"] == 0, report
                 pending.discard(session)
         if since is not None:
             # NFR-02: detach within 1 s of the stop condition.
@@ -63,7 +65,7 @@ with Limited(fixture="./protection-fixture", fields=[ENTRY]) as live:
     assert all(live.cli("status", s)["status"] == "active" for s in pair)
     live.fixture.stdin.write(b"burn\n")
     live.fixture.stdin.flush()
-    detached(live, pair, "performance_limit")
+    detached(live, pair, "performance_limit", captured=None)
     assert links() == baseline
     assert live.fixture.stdout.readline().strip() == b"done"
     live.cli("inspect", request=ENTRY, error="performance_limit")

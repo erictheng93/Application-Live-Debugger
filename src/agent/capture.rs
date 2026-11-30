@@ -371,8 +371,12 @@ fn run(
     if !detached {
         outcome = Err("detach_failed")
     }
-    if outcome.is_ok()
+    // A protection stop leaves the data path sound: events already in the ring go
+    // through the same sanitising drain, and a drain failure keeps the stop reason.
+    let protection_stop = matches!(outcome, Err("performance_limit" | "emergency_disabled"));
+    if (outcome.is_ok() || protection_stop)
         && let Err(code) = drain(&mut session, &job, &report)
+        && !protection_stop
     {
         outcome = Err(code)
     }
