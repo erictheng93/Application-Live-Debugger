@@ -163,6 +163,74 @@ jobs:
         continue-on-error: true
         run: |
           tests/acceptance/run-benchmark.sh stress 2>&1 | tee target/release-evidence/stress.log
+      - name: Retain verification evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: phase-one-verification
+          path: |
+            target/release-evidence/
+            target/acceptance/*/*.jsonl
+          if-no-files-found: warn
+      - name: Fail the job if any suite failed
+        if: always()
+        env:
+          STEPS: ${{ toJSON(steps) }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          steps = json.loads(os.environ["STEPS"])
+          bad = sorted(name for name, state in steps.items() if state.get("outcome") in ("failure", "cancelled"))
+          skipped = sorted(name for name, state in steps.items() if state.get("outcome") == "skipped")
+          print("failed suites:", bad or "none")
+          print("skipped suites:", skipped or "none")
+          sys.exit(1 if bad or skipped else 0)
+          PY
+
+  # NFR-03 is its own job so that a threshold miss does not hide the functional result. The report
+  # requires matrix and benchmark logs from identical artifacts, so the matrix is rebuilt here.
+  performance:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    defaults:
+      run:
+        # GitHub runs an explicit `bash` as `bash -e -o pipefail`, so `| tee` keeps a failing exit status.
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare evidence directory and KVM
+        id: kvm
+        run: |
+          mkdir -p target/release-evidence
+          # Hosted runners ship /dev/kvm root:kvm 0660. The runner container drops every capability, so the
+          # device must be world-accessible for QEMU to open it.
+          # Without /dev/kvm the udev commands may fail; the TCG fallback below must still be recorded.
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules || true
+          sudo udevadm control --reload-rules || true
+          sudo udevadm trigger --name-match=kvm || true
+          ls -l /dev/kvm || true
+          # Decide from an actual read-write open, which is what QEMU needs.
+          if [ -c /dev/kvm ] && (exec 3<>/dev/kvm) 2>/dev/null; then accel=kvm; else accel=tcg; fi
+          echo "ALD_ACCEL=$accel" >> "$GITHUB_ENV"
+          echo "runner accelerator for functional suites: $accel" | tee target/release-evidence/accelerator.txt
+          if [ "$accel" != kvm ]; then echo "::warning::No usable /dev/kvm; functional suites run under TCG and the performance gate will refuse to run"; fi
+      - name: Install pinned Rust toolchains and BPF linker
+        id: toolchains
+        run: |
+          rustup toolchain install 1.99.0 --profile minimal --component rustfmt,clippy,llvm-tools-preview --target x86_64-unknown-linux-musl
+          rustup toolchain install nightly-2026-09-28 --profile minimal --component rust-src,clippy --target x86_64-unknown-linux-musl
+          linker="$RUNNER_TEMP/bpf-linker.tar.zst"
+          curl --fail --location --retry 3 -o "$linker" https://github.com/aya-rs/bpf-linker/releases/download/v0.13.0/bpf-linker-x86_64-unknown-linux-musl.tar.zst
+          echo "0e9b2b30f68898177f1cb6f0ecbfa909a82479473a49a0ef66529fd088e3e410  $linker" | sha256sum -c -
+          tar --zstd -xf "$linker" -C "$HOME/.cargo/bin" bpf-linker
+          bpf-linker --version
+      - name: Optimization matrix, PIE/ASLR and live capture
+        id: matrix
+        continue-on-error: true
+        run: |
+          tests/acceptance/build-matrix.sh live 2>&1 | tee target/release-evidence/matrix.log
       - name: Count-only uprobe control experiment (hardware acceleration required)
         id: trap_floor
         env:
@@ -191,11 +259,11 @@ jobs:
         continue-on-error: true
         run: |
           python3 tests/acceptance/report.py target/release-evidence/matrix.log target/release-evidence/benchmark.log target/release-evidence/trap-floor.log target/release-evidence/report
-      - name: Retain verification evidence
+      - name: Retain performance evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: phase-one-verification
+          name: phase-one-performance
           path: |
             target/release-evidence/
             target/acceptance/*/*.jsonl
