@@ -87,7 +87,7 @@ def described_location(path):
 
 def assert_confinement(proc):
     # Observe the real worker only after its filter is active. It runs single-
-    # threaded and holds just the three protocol descriptors at this point.
+    # threaded and holds no descriptor beyond the three protocol ones.
     while proc.poll() is None:
         try:
             status = dict(line.split(":", 1) for line in Path(f"/proc/{proc.pid}/status").read_text().splitlines())
@@ -120,7 +120,9 @@ def observe_confined(proc, status):
     for cap in ("CapEff", "CapPrm", "CapInh", "CapAmb"):
         assert int(status[cap], 16) == 0
     assert status["Threads"].strip() == "1"
-    assert set(os.listdir(f"/proc/{proc.pid}/fd")) == {"0", "1", "2"}
+    fds = {fd: os.readlink(f"/proc/{proc.pid}/fd/{fd}") for fd in os.listdir(f"/proc/{proc.pid}/fd")}
+    # The worker drops stdin once the image is read, so 0 may already be closed.
+    assert {"1", "2"} <= set(fds) <= {"0", "1", "2"}, fds
     assert "536870912" in Path(f"/proc/{proc.pid}/limits").read_text()
     return True
 
