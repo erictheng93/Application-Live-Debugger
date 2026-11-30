@@ -27,8 +27,9 @@ tests/acceptance/build-fixture.sh fixtures/synchronous.rs "$out/ald-fixture" 3 a
 cat > "$out/run" <<'GUEST'
 ALD_LATENCY_FILE=$(mktemp)
 export ALD_LATENCY_FILE
-# Keep kernel messages off the console during the dump: a soft-lockup report once landed inside a record.
-trap 'dmesg -n 1; cat "$ALD_LATENCY_FILE"; dmesg -n 7' EXIT
+# The serial dump itself stalls a nested-QEMU CPU long enough for the soft-lockup detector, whose
+# emergency-level report ignores the console log level and landed inside records. Measurement is over here.
+trap 'echo 0 > /proc/sys/kernel/watchdog; dmesg -n 1; cat "$ALD_LATENCY_FILE"; dmesg -n 7' EXIT
 GUEST
 echo "ALD_PERFORMANCE_MODE=$mode ALD_WARMUP_SECONDS=${ALD_WARMUP_SECONDS:-10} python3 -u $suite.py" >> "$out/run"
 ALD_DIRECT_SUITE="$suite" ALD_TIMEOUT="${ALD_TIMEOUT:-2400}" tests/runner/run.sh "$out"
