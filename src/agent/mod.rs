@@ -378,6 +378,14 @@ impl State {
     }
 }
 
+/// The CPU limit is a share of one core summed over the target's threads. With
+/// every configured CPU busy the target reaches 100 x CPUs, so a limit there or
+/// above can never stop a capture (SEC-06).
+fn cpu_ceiling() -> u32 {
+    // SAFETY: sysconf reads a constant system parameter.
+    u32::try_from(unsafe { libc::sysconf(libc::_SC_NPROCESSORS_CONF) }).unwrap_or(0) * 100
+}
+
 fn validate_policy(policy: &Policy) -> Result<()> {
     if policy.version != 1 || !valid_id(&policy.policy_id) || policy.applications.len() > 32 {
         return Err("invalid_policy");
@@ -389,6 +397,7 @@ fn validate_policy(policy: &Policy) -> Result<()> {
             || app.fields.len() > 128
             || !(1..=10_000).contains(&app.sample_percent)
             || app.max_target_cpu_percent == 0
+            || u32::from(app.max_target_cpu_percent) >= cpu_ceiling()
             || app.approval_ref.as_deref().is_some_and(|r| !valid_id(r))
             || app.public_strings.iter().any(|p| {
                 p.literals.len() > 32
@@ -678,6 +687,16 @@ mod tests {
         ] {
             assert!(rate(percent.clone()).is_err(), "{percent}");
         }
+    }
+
+    #[test]
+    fn cpu_limit_must_be_reachable_on_this_host() {
+        let limit = |v: u32| policy(json!({ "max_target_cpu_percent": v }));
+        let ceiling = cpu_ceiling();
+        assert!(ceiling >= 100);
+        // Above one core is valid for multi-threaded targets on multi-CPU hosts.
+        assert!(limit(95).is_ok() && limit((ceiling - 1).min(u16::MAX.into())).is_ok());
+        assert!(limit(0).is_err() && limit(ceiling).is_err());
     }
 
     #[test]
