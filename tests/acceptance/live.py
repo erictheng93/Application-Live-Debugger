@@ -88,7 +88,8 @@ class Live:
                 raise RuntimeError(f"unexpected rejection for {args}: {proc!r}")
             return
         if proc.returncode:
-            raise RuntimeError(f"CLI {args} failed: {proc.stderr.strip()}")
+            # A dead agent is the usual cause of agent_unavailable; its exit status says how it died.
+            raise RuntimeError(f"CLI {args} failed: {proc.stderr.strip()} (agent exit status {self.agent.poll()})")
         return json.loads(proc.stdout)
 
     def hit(self, n):

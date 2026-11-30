@@ -34,6 +34,7 @@ pub fn start() -> Result<()> {
         loop {
             tokio::time::sleep(Duration::from_millis(250)).await;
             if child.try_wait().ok() != Some(None) || sender.write_all(&[1]).is_err() {
+                eprintln!("agent_failed: watchdog lost");
                 std::process::abort();
             }
         }
@@ -89,6 +90,7 @@ pub(crate) fn monitor() -> Result<()> {
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => {
                 // pidfd remains bound to the original task through PID reuse.
+                eprintln!("agent_failed: watchdog killed a stalled agent");
                 unsafe {
                     libc::syscall(
                         libc::SYS_pidfd_send_signal,

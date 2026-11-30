@@ -508,6 +508,7 @@ pub async fn run() -> Result<()> {
             tokio::time::sleep(Duration::from_secs(1)).await;
             if let Ok(mut entries) = janitor.entries.try_lock() {
                 if entries.live.values().any(|s| !s.healthy()) {
+                    eprintln!("agent_failed: capture poll stalled");
                     std::process::abort()
                 }
                 entries.live.retain(|_, s| !s.stale());
