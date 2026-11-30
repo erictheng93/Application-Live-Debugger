@@ -14,12 +14,30 @@ pub struct ArtifactId {
 
 /// Supplied by the trusted build/approval process for exactly these executable bytes.
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[serde(from = "EvidenceInput")]
 pub struct BuildEvidence {
     pub sha256: String,
     pub distinct_functions: std::collections::BTreeMap<String, u64>,
-    #[serde(default)]
-    pub non_unwinding_functions: Vec<String>,
+}
+
+// Accept the previous manifest format. Its retired return whitelist has no
+// authority over the decoder; continue rejecting other unrecognized keys.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EvidenceInput {
+    sha256: String,
+    distinct_functions: std::collections::BTreeMap<String, u64>,
+    #[serde(default, rename = "non_unwinding_functions")]
+    _legacy: Option<Vec<String>>,
+}
+
+impl From<EvidenceInput> for BuildEvidence {
+    fn from(input: EvidenceInput) -> Self {
+        Self {
+            sha256: input.sha256,
+            distinct_functions: input.distinct_functions,
+        }
+    }
 }
 
 impl BuildEvidence {
@@ -27,7 +45,6 @@ impl BuildEvidence {
         evidence: Option<&'a Self>,
         id: &ArtifactId,
         function: &str,
-        returns: bool,
     ) -> Result<(&'a str, u64), &'static str> {
         let evidence = evidence.ok_or("ambiguous_symbol")?;
         if evidence.sha256 != id.sha256 {
@@ -46,9 +63,6 @@ impl BuildEvidence {
                 .any(|(other, value)| other != canonical && value == pc)
         {
             return Err("ambiguous_symbol");
-        }
-        if returns && !evidence.non_unwinding_functions.contains(canonical) {
-            return Err("unsupported_unwind");
         }
         Ok((canonical, *pc))
     }
@@ -164,33 +178,50 @@ mod tests {
         let mut evidence = BuildEvidence {
             sha256: "digest".into(),
             distinct_functions: [("a::f".into(), 1), ("b::f".into(), 2)].into(),
-            non_unwinding_functions: vec!["a::f".into()],
         };
         assert_eq!(
-            BuildEvidence::site(None, &id, "a::f", true),
+            BuildEvidence::site(None, &id, "a::f"),
             Err("ambiguous_symbol")
         );
         assert_eq!(
-            BuildEvidence::site(Some(&evidence), &id, "f", true),
+            BuildEvidence::site(Some(&evidence), &id, "f"),
             Err("ambiguous_symbol")
         );
         assert_eq!(
-            BuildEvidence::site(Some(&evidence), &id, "a::f", true),
+            BuildEvidence::site(Some(&evidence), &id, "a::f"),
             Ok(("a::f", 1))
         );
         assert_eq!(
-            BuildEvidence::site(Some(&evidence), &id, "b::f", true),
-            Err("unsupported_unwind")
+            BuildEvidence::site(Some(&evidence), &id, "b::f"),
+            Ok(("b::f", 2))
         );
         evidence.distinct_functions.insert("other".into(), 1);
         assert_eq!(
-            BuildEvidence::site(Some(&evidence), &id, "a::f", true),
+            BuildEvidence::site(Some(&evidence), &id, "a::f"),
             Err("ambiguous_symbol")
         );
         evidence.sha256 = "other".into();
         assert_eq!(
-            BuildEvidence::site(Some(&evidence), &id, "a::f", true),
+            BuildEvidence::site(Some(&evidence), &id, "a::f"),
             Err("build_mismatch")
+        );
+    }
+
+    #[test]
+    fn legacy_manifests_roundtrip_without_the_retired_allowlist() {
+        let input =
+            r#"{"sha256":"abc","distinct_functions":{"f":42},"non_unwinding_functions":[]}"#;
+        let evidence: BuildEvidence = serde_json::from_str(input).unwrap();
+        assert_eq!(evidence.distinct_functions["f"], 42);
+        assert_eq!(
+            serde_json::to_string(&evidence).unwrap(),
+            r#"{"sha256":"abc","distinct_functions":{"f":42}}"#
+        );
+        assert!(
+            serde_json::from_str::<BuildEvidence>(
+                &input.replace("non_unwinding_functions", "unknown")
+            )
+            .is_err()
         );
     }
 

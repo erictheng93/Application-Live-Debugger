@@ -1,5 +1,7 @@
 //! Isolated kernel acceptance check. Only attaches to this program's spawned child.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod support;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod guest {
     use ald_probe::{CAPTURED, Mode, Operand, Plan, READ_FAILED, Session, TRUNCATED};
     use std::{
@@ -14,6 +16,7 @@ mod guest {
     };
 
     #[inline(never)]
+    #[unsafe(no_mangle)]
     extern "C" fn checked_quantity(quantity: i64) -> i64 {
         black_box(quantity) * 17 + 3
     }
@@ -24,6 +27,7 @@ mod guest {
     }
 
     #[inline(never)]
+    #[unsafe(no_mangle)]
     extern "C" fn checked_recursive(depth: u32) -> u64 {
         if depth == 0 {
             return 1;
@@ -32,6 +36,7 @@ mod guest {
     }
 
     #[inline(never)]
+    #[unsafe(no_mangle)]
     fn checked_gate(release: &std::sync::Barrier, entered: &std::sync::mpsc::Sender<()>) -> i64 {
         entered.send(()).unwrap();
         release.wait();
@@ -59,7 +64,7 @@ mod guest {
             for _ in 0..128 {
                 rx.recv().unwrap();
             }
-            // This frame cannot enter the full map and must return first.
+            // The newest frame must be admitted even if older LRU records have been evicted.
             assert_eq!(checked_gate(&std::sync::Barrier::new(1), &tx), 17);
             release.wait();
         });
@@ -233,13 +238,15 @@ mod guest {
         // Emit verifier diagnostics here, in the isolated fixture, before loading live sessions.
         {
             let mut verifier = aya::Ebpf::load(&object).unwrap();
-            for name in ["observe", "observe_return"] {
+            for name in ["observe", "observe_exit"] {
                 let program: &mut aya::programs::UProbe =
                     verifier.program_mut(name).unwrap().try_into().unwrap();
                 program.load().unwrap();
             }
         }
         let offset = file_offset(checked_quantity as *const () as u64);
+        let quantity_rets =
+            super::support::return_offsets("./acceptance", "checked_quantity", offset);
         let (mut target, mut stdin, mut stdout) = spawn_target(None);
         let exe = File::open(format!("/proc/{}/exe", target.id())).unwrap();
         let base = Plan {
@@ -248,6 +255,7 @@ mod guest {
             uid: unsafe { libc::getuid() },
             start_time_ticks: start_ticks(target.id()),
             file_offset: offset,
+            return_offsets: &[],
             duration_seconds: 30,
             max_events: 100,
             sample_rate: 10_000,
@@ -307,6 +315,11 @@ mod guest {
                 &exe,
                 Plan {
                     mode,
+                    return_offsets: if mode == Mode::Return {
+                        &quantity_rets
+                    } else {
+                        &[]
+                    },
                     operand: Operand::Register(reg),
                     ..base
                 },
@@ -392,12 +405,16 @@ mod guest {
         assert!(dropped > 0);
         assert_eq!(captured + dropped, 100);
         drop(s);
+        let recursive_offset = file_offset(checked_recursive as *const () as u64);
+        let recursive_rets =
+            super::support::return_offsets("./acceptance", "checked_recursive", recursive_offset);
         let mut recursive = Session::attach(
             &object,
             &exe,
             Plan {
                 mode: Mode::Return,
-                file_offset: file_offset(checked_recursive as *const () as u64),
+                file_offset: recursive_offset,
+                return_offsets: &recursive_rets,
                 operand: Operand::Register(0),
                 ..base
             },
@@ -406,22 +423,27 @@ mod guest {
         .unwrap();
         writeln!(stdin, "recursion").unwrap();
         assert_eq!(stdout.next().unwrap(), "7");
-        for _ in 0..3 {
+        let mut previous_duration = 0;
+        for expected in [1, 2, 4, 7] {
+            let event = recursive.next().unwrap().unwrap();
+            assert_eq!(event.status, CAPTURED);
             assert_eq!(
-                recursive.next().unwrap().unwrap().status,
-                ald_probe::UNMATCHED
+                u64::from_le_bytes(event.data[..8].try_into().unwrap()),
+                expected
             );
+            assert!(event.duration_ns > previous_duration);
+            previous_duration = event.duration_ns;
         }
-        let outer = recursive.next().unwrap().unwrap();
-        assert_eq!(outer.status, CAPTURED);
-        assert_eq!(u64::from_le_bytes(outer.data[..8].try_into().unwrap()), 7);
         recursive.detach().unwrap();
+        let gate_offset = file_offset(checked_gate as *const () as u64);
+        let gate_rets = super::support::return_offsets("./acceptance", "checked_gate", gate_offset);
         let mut full = Session::attach(
             &object,
             &exe,
             Plan {
                 mode: Mode::Return,
-                file_offset: file_offset(checked_gate as *const () as u64),
+                file_offset: gate_offset,
+                return_offsets: &gate_rets,
                 operand: Operand::Register(0),
                 ..base
             },
@@ -430,9 +452,14 @@ mod guest {
         .unwrap();
         writeln!(stdin, "map-full").unwrap();
         assert_eq!(stdout.next().unwrap(), "done");
-        assert_eq!(full.next().unwrap().unwrap().status, ald_probe::UNMATCHED);
+        let newest = full.next().unwrap().unwrap();
+        assert_eq!(newest.status, CAPTURED);
+        assert_eq!(i64::from_le_bytes(newest.data[..8].try_into().unwrap()), 17);
+        assert!(newest.duration_ns > 0);
         full.detach().unwrap();
-        println!("Recursive inner returns and full correlation map explicitly marked unmatched");
+        println!(
+            "Recursive frames matched individually; a full LRU correlation map admitted the newest frame"
+        );
         let cpus = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) } as usize;
         for cpu in 0..cpus {
             let mut changed = Session::attach(&object, &exe, base, || true).unwrap();
@@ -502,6 +529,7 @@ mod guest {
                 Plan {
                     session_id: 2,
                     mode: Mode::Return,
+                    return_offsets: &quantity_rets,
                     operand: Operand::Register(0),
                     ..base
                 },

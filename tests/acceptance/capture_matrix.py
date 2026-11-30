@@ -2,7 +2,8 @@
 import hashlib
 import json
 import os
-import shutil
+import re
+import subprocess
 from pathlib import Path
 
 from live import ENTRY, LOCAL, RETURN, Live
@@ -71,23 +72,28 @@ def main():
             assert [e["result"] for e in final["events"]] == [{"status": "captured", "value": n + delta} for n in range(5)], final
     print("SHADOW_GUARD inner and outer `level` bindings captured their known values", flush=True)
     unwind = {**RETURN, "function": "maybe_unwind"}
-    entry = {**ENTRY, "function": "maybe_unwind", "variable": "value"}
-    with Live(fixture="./unwind", fields=[unwind, entry]) as live:
-        assert live.hit(42) == "caught"
-        live.cli("inspect", request=unwind, error="unsupported_unwind")
-        session = live.inspect(entry, count=2)
-        assert live.hit(42) == "caught" and live.hit(3) == "3,-47,-796"
-        final = live.wait(session)
-        assert final["probe_detached"] and [e["result"]["value"] for e in final["events"]] == [42, 3]
-        print("UNWIND_GUARD caught panic and ordinary return verified after rejected attach", flush=True)
-    # A return approval that wrongly claims non-unwinding is still refused: the image can raise an unwind.
-    shutil.copy("./unwind", "./unwind-claimed")
-    claimed = json.loads(Path("./unwind.ald-build.json").read_text())
-    claimed["non_unwinding_functions"] = ["ald_fixture::maybe_unwind"]
-    Path("./unwind-claimed.ald-build.json").write_text(json.dumps(claimed))
-    with Live(fixture="./unwind-claimed", fields=[unwind]) as live:
-        live.cli("inspect", request=unwind, error="unsupported_unwind")
-    print("UNWIND_GUARD ELF with an unwind entry point refused a claimed non-unwinding return probe", flush=True)
+    multi = {**RETURN, "function": "multi_return"}
+    tail = {**RETURN, "function": "tail_return"}
+    with Live(fixture="./unwind", fields=[unwind, multi, tail]) as live:
+        session = live.inspect(unwind, count=2)
+        assert live.hit(3) == "3,-47,-796" and live.hit(42) == "caught"
+        assert live.hit(4) == "4,-46,-779"
+        events = live.wait(session)["events"]
+        assert [e["result"]["value"] for e in events] == [3, 4] and all(e["duration_ns"] > 0 for e in events)
+        asm = subprocess.check_output(["objdump", "-d", "--disassemble=multi_return", "./unwind"], text=True)
+        assert len(re.findall(r"\bretq?\s*$", asm, re.M)) == 5, asm
+        inputs = [0, 11, 222, 3333, 4]
+        sessions = [live.inspect(multi, count=len(inputs)) for _ in range(2)]
+        live.cli("inspect", request=multi, error="quota_exceeded")
+        for n in inputs:
+            live.hit(n)
+        for session in sessions:
+            final = live.wait(session)
+            events = final["events"]
+            assert [e["result"]["value"] for e in events] == [13, 34, 255, 3376, 57], final
+            assert final["dropped"] == 0 and all(e["duration_ns"] > 0 for e in events), final
+        live.cli("inspect", request=tail, error="unsupported_tail_call")
+    print("RET_SITES caught unwind survived; two sessions captured all five exits, third refused; tail call refused", flush=True)
     for opt in range(4):
         fixture = f"./fixture-{opt}"
         cases = [(ENTRY, lambda n:n), (quantity, lambda n:n-50),

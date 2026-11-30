@@ -284,14 +284,14 @@ def run():
             for session in granted:
                 assert live.cli("cancel", session)["probe_detached"]
         print("Concurrent requests respected the five-probe per-process quota")
-        # A return probe costs two: 2 + 2 + 1 fills the quota.
+        # Each return session consumes two units, leaving one for an entry session.
         granted = [live.inspect(RETURN, 1), live.inspect(RETURN, 1), live.inspect(ENTRY, 1)]
         live.cli("inspect", request={**ENTRY, "max_events": 1}, error="quota_exceeded")
         live.cli("cancel", granted.pop())
         live.cli("inspect", request={**RETURN, "max_events": 1}, error="quota_exceeded")
         for session in granted:
             assert live.cli("cancel", session)["probe_detached"]
-        print("Return probes count twice against the five-probe quota")
+        print("Each return session consumed two units of the five-unit process quota")
         requested = time.monotonic()
         session = live.inspect(ENTRY, ttl=30)
         start = time.monotonic()

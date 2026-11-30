@@ -1,6 +1,6 @@
-//! Live evidence for the `unsupported_unwind` gate: a panic=unwind Rust unwind that crosses a
-//! frame whose return address a uretprobe replaced aborts the target. Drives the probe layer
-//! directly (no product gate) against panic=unwind builds of probe/unwind_target.rs.
+//! Validate normal RET-site events and caught Rust unwinds in an isolated guest.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod support;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod guest {
     use ald_probe::{CAPTURED, Mode, Operand, Plan, Session};
@@ -8,17 +8,10 @@ mod guest {
         env,
         fs::{self, File},
         io::{BufRead, BufReader, Write},
-        os::unix::process::ExitStatusExt,
         process::{Command, Stdio},
         sync::mpsc,
         time::Duration,
     };
-
-    const OUTER: usize = 0;
-    const MIDDLE: usize = 1;
-    const INNER: usize = 2;
-    /// _URC_END_OF_STACK: the unwinder found no FDE for the uretprobe trampoline address.
-    const ABORT: &str = "fatal runtime error: failed to initiate panic, error 5";
 
     fn start_ticks(pid: u32) -> u64 {
         let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
@@ -26,26 +19,12 @@ mod guest {
         tail.split_whitespace().nth(19).unwrap().parse().unwrap()
     }
 
-    /// One fresh target per run, since a case may kill it. Returns the output line per call,
-    /// the values captured per call, the wait status and stderr.
-    #[allow(clippy::type_complexity)]
-    fn run_case(
-        object: &[u8],
-        target: &str,
-        probe: usize,
-        mode: Mode,
-        trigger: u64,
-    ) -> (
-        Vec<Option<String>>,
-        Vec<Vec<u64>>,
-        std::process::ExitStatus,
-        String,
-    ) {
-        let err_path = "unwind-stderr";
+    fn run_case(object: &[u8], target: &str, probe: usize) {
+        let symbol = ["outer", "middle", "inner"][probe];
         let mut child = Command::new(target)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(File::create(err_path).unwrap())
+            .stderr(Stdio::inherit())
             .spawn()
             .unwrap();
         let mut stdin = child.stdin.take().unwrap();
@@ -58,14 +37,18 @@ mod guest {
                 }
             }
         });
-        let next = || rx.recv_timeout(Duration::from_secs(30)).ok();
-        let ready = next().unwrap();
+        let next = || {
+            rx.recv_timeout(Duration::from_secs(30))
+                .expect("fixture response")
+        };
+        let ready = next();
         let offsets: Vec<u64> = ready
             .split(' ')
             .skip(1)
             .map(|v| v.parse().unwrap())
             .collect();
         let exe = File::open(format!("/proc/{}/exe", child.id())).unwrap();
+        let returns = super::support::return_offsets(target, symbol, offsets[probe]);
         let mut session = Session::attach(
             object,
             &exe,
@@ -75,100 +58,59 @@ mod guest {
                 uid: unsafe { libc::getuid() },
                 start_time_ticks: start_ticks(child.id()),
                 file_offset: offsets[probe],
+                return_offsets: &returns,
                 duration_seconds: 30,
                 max_events: 100,
                 sample_rate: 10_000,
                 width: 8,
-                operand: Operand::Register(if mode == Mode::Return { 0 } else { 5 }),
-                mode,
+                operand: Operand::Register(0),
+                mode: Mode::Return,
             },
             || true,
         )
         .unwrap();
-        let drain = |s: &mut Session| {
-            let mut got = Vec::new();
-            while let Some(e) = s.next().unwrap() {
-                assert_eq!(e.status, CAPTURED);
-                assert!(mode != Mode::Return || e.duration_ns > 0);
-                got.push(u64::from_le_bytes(e.data[..8].try_into().unwrap()));
+        let mut call = |command: &str, response: &str, expected: Option<u64>, min_ns| {
+            writeln!(stdin, "{command}").unwrap();
+            assert_eq!(next(), response);
+            let mut values = Vec::new();
+            while let Some(event) = session.next().unwrap() {
+                assert_eq!(event.status, CAPTURED);
+                assert!(event.duration_ns >= min_ns);
+                values.push(u64::from_le_bytes(event.data[..8].try_into().unwrap()));
             }
-            got
+            assert_eq!(
+                values,
+                expected.into_iter().collect::<Vec<_>>(),
+                "{symbol} {command}"
+            );
         };
-        let (mut lines, mut events) = (Vec::new(), Vec::new());
-        for n in [5, trigger, 6, 7, trigger, 8] {
-            let line = writeln!(stdin, "{n}").ok().and_then(|_| next());
-            events.push(drain(&mut session));
-            let dead = line.is_none();
-            lines.push(line);
-            if dead {
-                break;
-            }
+        call("5", "16", Some(if probe == 2 { 15 } else { 16 }), 1);
+        for command in ["1", "2"] {
+            call(command, "caught", (probe == 0).then_some(u64::MAX), 1);
         }
+        if probe == 1 {
+            call("storm", "caught 10000", None, 1);
+            call("recover", "25", Some(25), 2_000_000);
+            println!("UNWIND_STORM target={target} panics=10000 recovered=25");
+        }
+        call("8", "25", Some(if probe == 2 { 24 } else { 25 }), 2_000_000);
         drop(stdin);
-        let status = child.wait().unwrap();
+        assert!(child.wait().unwrap().success());
         session.stop().unwrap();
-        assert!(drain(&mut session).is_empty());
+        let expected_count = [4, 3, 2][probe];
+        assert_eq!(session.counts().unwrap(), (expected_count, 0));
+        assert!(session.next().unwrap().is_none());
         session.detach().unwrap();
-        (lines, events, status, fs::read_to_string(err_path).unwrap())
+        println!("UNWIND_RET_SITES target={target} symbol={symbol} survived=true");
     }
 
     pub fn run() {
         let object = fs::read("ald-ebpf").unwrap();
-        let caught = || Some("caught".to_owned());
-        let line = |v: u64| Some(v.to_string());
         for target in env::args().skip(1) {
-            // trigger 1 panics in inner, 2 in middle; outer holds the catch_unwind.
-            for (probe, mode, trigger) in [
-                (MIDDLE, Mode::Return, 1),
-                (MIDDLE, Mode::Return, 2),
-                (INNER, Mode::Return, 1),
-                (OUTER, Mode::Return, 1),
-                (OUTER, Mode::Return, 2),
-                (MIDDLE, Mode::Scalar, 1),
-                (MIDDLE, Mode::Scalar, 2),
-            ] {
-                for run in 0..3 {
-                    let (lines, events, status, stderr) =
-                        run_case(&object, &target, probe, mode, trigger);
-                    println!(
-                        "UNWIND_CASE target={target} probe={} mode={} trigger={trigger} run={run} \
-                         exit_code={:?} signal={:?} lines={lines:?} events={events:?} stderr={stderr:?}",
-                        ["outer", "middle", "inner"][probe],
-                        if mode == Mode::Return {
-                            "return"
-                        } else {
-                            "entry"
-                        },
-                        status.code(),
-                        status.signal()
-                    );
-                    if mode == Mode::Return && probe != OUTER {
-                        // The unwind crosses the hijacked frame: the target aborts.
-                        let normal = if probe == INNER { 15 } else { 16 };
-                        assert_eq!(lines, [line(16), None]);
-                        assert_eq!(events, [vec![normal], vec![]]);
-                        assert_eq!(status.signal(), Some(libc::SIGABRT));
-                        assert!(stderr.contains(ABORT), "{stderr}");
-                    } else {
-                        // The catch is inside the hijacked frame, or no return address is replaced.
-                        assert_eq!(
-                            lines,
-                            [line(16), caught(), line(19), line(22), caught(), line(25)]
-                        );
-                        let expected: Vec<Vec<u64>> = if mode == Mode::Return {
-                            [16, u64::MAX, 19, 22, u64::MAX, 25].map(|v| vec![v]).into()
-                        } else {
-                            [5, trigger, 6, 7, trigger, 8].map(|v| vec![v]).into()
-                        };
-                        assert_eq!(events, expected);
-                        assert!(status.success() && !stderr.contains("fatal runtime error"));
-                    }
-                }
+            for probe in 0..3 {
+                run_case(&object, &target, probe);
             }
         }
-        println!(
-            "UNWIND_ABORT unwind across a uretprobe-hijacked frame aborted the panic=unwind target"
-        );
     }
 }
 

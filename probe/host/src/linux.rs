@@ -35,7 +35,7 @@ impl Session {
     pub fn attach(
         object: &[u8],
         executable: &File,
-        plan: Plan,
+        plan: Plan<'_>,
         is_current: impl FnOnce() -> bool,
     ) -> Result<Self, &'static str> {
         let task = crate::kernel::task_layout()?;
@@ -74,7 +74,7 @@ impl Session {
             .map_err(|_| "attach_credential_guard_failed")?;
         let target = format!("/proc/self/fd/{}", executable.as_raw_fd());
         let programs: &[&str] = if plan.mode == Mode::Return {
-            &["observe_return", "observe"]
+            &["observe_exit", "observe"]
         } else {
             &["observe"]
         };
@@ -84,10 +84,18 @@ impl Session {
                 .ok_or("invalid_object")?
                 .try_into()
                 .map_err(|_| "invalid_object")?;
+            if !matches!(program.kind(), aya::programs::ProbeKind::Entry) {
+                return Err("invalid_object");
+            }
+            let offsets = if *name == "observe_exit" {
+                plan.return_offsets
+            } else {
+                std::slice::from_ref(&plan.file_offset)
+            };
             program.load().map_err(|_| "load_uprobe_failed")?;
             program
                 .attach(
-                    [plan.file_offset],
+                    offsets.iter().copied(),
                     &target,
                     aya::programs::uprobe::UProbeScope::OneProcess(pid),
                 )
@@ -156,8 +164,8 @@ impl Session {
             return Ok(());
         }
         self.disable()?;
-        for name in ["observe", "observe_return", "revoke_creds", "revoke_exec"] {
-            if name == "observe_return" && self.plan.mode != RETURN {
+        for name in ["observe", "observe_exit", "revoke_creds", "revoke_exec"] {
+            if name == "observe_exit" && self.plan.mode != RETURN {
                 continue;
             }
             match self.bpf.program_mut(name).ok_or("invalid_object")? {
