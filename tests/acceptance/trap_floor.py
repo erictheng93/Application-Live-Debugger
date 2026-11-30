@@ -9,7 +9,7 @@ import statistics
 import struct
 import subprocess
 
-from benchmark import PAIRS, WINDOW_SECONDS, cpu_us_per_hit, emit, window_complete, workload
+from benchmark import PAIRS, WINDOW_SECONDS, SAMPLE_PERCENT, cpu_us_per_hit, emit, window_complete, workload
 from live import Live, TARGET, unprivileged
 
 
@@ -55,14 +55,15 @@ def fixture_counter(live):
 
 
 def main():
-    emit("FLOOR_ENV", {"reference_iterations":0,"arch":os.uname().machine, "kernel":os.uname().release,
+    emit("FLOOR_ENV", {"reference_iterations":0,"clock_ticks_per_second":os.sysconf("SC_CLK_TCK"),"arch":os.uname().machine, "kernel":os.uname().release,
                        "fixture_sha256":hashlib.sha256(Path("ald-fixture").read_bytes()).hexdigest(),
                        "toolchain":Path("toolchain.txt").read_text(),
                        "comparison":"count-only perf uprobe on fixture_quantity vs no uprobe",
                        "pairs":PAIRS, "window_seconds":WINDOW_SECONDS})
     increases = {key:[] for key in ("cpu_percent", "p95_ns", "p99_ns")}
     extra_costs = []
-    with fixture_only() as live:
+    fixture = fixture_only() if os.environ.get("ALD_FLOOR_FIXTURE_ONLY") == "1" else Live(sample=SAMPLE_PERCENT)
+    with fixture as live:
         workload(live, 1000, [1], False, "unattached_warmup")
         for pair in range(PAIRS):
             observations = {}
