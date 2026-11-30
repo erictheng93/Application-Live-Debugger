@@ -7,7 +7,7 @@
 | 項目 | 判定與修正 |
 | --- | --- |
 | FR-103 函式歸屬 | O3 對照檔只留下 `unused`。修正同時檢查已知同址符號，以及由可信建置提供、綁定 ELF SHA-256 的函式名稱與入口 PC。缺少可區分來源的證據時，在掛載前回覆 `ambiguous_symbol`。 |
-| FR-102／107 返回與展開 | 返回探針需要該次建置、該函式的不可展開核准。對可能展開的 fixture，驗證拒絕返回探針後仍能以入口探針觀察同一執行緒捕捉 panic 和下一次正常呼叫。原版本是否會在特定 unwinder 上 abort 仍未實證。 |
+| FR-102／107 返回與展開 | 返回探針需要該次建置、該函式的不可展開核准。對可能展開的 fixture，驗證拒絕返回探針後仍能以入口探針觀察同一執行緒捕捉 panic 和下一次正常呼叫。abort 已在 Linux 6.6.142 實證：panic=unwind 的 Rust 目標若在展開路徑上的 frame 掛有 uretprobe，panic 無法被外層 `catch_unwind` 捕捉，程序以 SIGABRT 結束（見「返回探針與展開」）。 |
 | SEC-07 解析與驗證 | 保留原本的固定反例。每次另產生 64 組 DWARF 變異、36 個具來源真值的函式，以及 4,096 組測試 operand 界限的計畫。各測試印出可重播的 seed。 |
 | SEC-08 稽核與控制 | 拒絕計數獨立寫入。操作封存檔保存至管理員移出，空間不足時拒絕新掛載並預留結束紀錄空間。磁碟同步移出共用鎖，取消時先卸載再回報稽核結果。 |
 | SEC-06 停用 | 受保護的 `capture.disabled` 會拒絕新掛載並卸載既有探針。目標 CPU 連續兩個觀察區間超過政策上限，會停止該 PID 的擷取。CPU 指標涵蓋整個目標程序，服務延遲告警可由外部監控觸發停用。 |
@@ -43,7 +43,7 @@ fixture 一律以 PIE 建置。矩陣現在斷言每個 fixture 為 `ET_DYN`、�
 | PRD | 驗證內容 | 可重跑的證據 |
 | --- | --- | --- |
 | FR-101、SEC-01 | 核准映像的 Build ID、SHA-256、開機識別碼、PID、啟動時間及執行緒 UID。退出、同一執行檔再次 exec、憑證變更 | `scripts/release/target-identity.sh`、`probe/check-kernel.sh` |
-| FR-102、FR-107 | 動態入口與返回、同步計時。遞迴未配對與 map 容量耗盡回報明確狀態。重複掛載 100 次後核對 FD、link、map、program | `probe/check-kernel.sh` |
+| FR-102、FR-107 | 動態入口與返回、同步計時。遞迴未配對與 map 容量耗盡回報明確狀態。重複掛載 100 次後核對 FD、link、map、program。panic=unwind 目標的展開穿過 uretprobe frame 時 abort（`UNWIND_ABORT`） | `probe/check-kernel.sh` |
 | FR-103–105、NFR-01 | 以獨立反組譯和行號表核對 ELF offset、PC 與 source line。以已知真值比對 CFI / fbreg、breg、plus_uconst、stack_value 和常數。測試同名函式、遮蔽及變數消失。實際擷取 C/Rust ABI 的入口、返回與 Release 區域變數 | `tests/acceptance/build-matrix.sh live`、`tests/locations/run.sh` |
 | FR-106、FR-111、SEC-02–04 | 正負整數、各位寬、布林、核准 C 字串、無效指標、截斷、未核准內容與 canary 在 CLI、MCP、稽核的輸出邊界 | `tests/session-e2e.sh`、`probe/check-kernel.sh` |
 | FR-108–110、SEC-05–06、NFR-02 | 版本化有限計畫、每 session 的 kernel tickets、ring drops、每程序五個探針、期限、取消、SIGKILL 與 SIGSTOP 清理 | `cargo test --manifest-path probe/Cargo.toml`、`tests/session-e2e.sh` |
@@ -55,9 +55,22 @@ fixture 一律以 PIE 建置。矩陣現在斷言每個 fixture 為 `ET_DYN`、�
 
 先前一次本機執行列出 105 個 runtime 與 27 個 eBPF SBOM 元件，RustSec 0 個已知漏洞，另有 `chrono` 停止維護通知（RUSTSEC-2026-0543），授權與來源掃描無錯誤；原始輸出只存在於被忽略的 `target/`，未納入證據。`deny.toml` 現加入 advisories 與 bans，並以附理由的 ignore 記錄該通知（提議的例外，核准者尚待維護者確認，並非已核准）。`scripts/release/supply-chain.sh` 會寫出 `target/release-evidence/supply-chain-summary.json`（不在受版本控制的檔案中，避免之後的 `ALD_ENV` 紀錄為 `git_dirty=yes`），CI 一併上傳；cargo-deny 與 cargo-cyclonedx 未安裝於本機，尚未執行。
 
+## 返回探針與展開
+
+`probe/host/examples/unwind_return.rs` 直接驅動探針層（不經產品閘門），對 `probe/unwind_target.rs` 的 panic=unwind 建置掛載返回探針。`outer` 以 `catch_unwind` 呼叫 `middle`，`middle` 呼叫 `inner`；輸入 1 在 `inner` panic，輸入 2 在 `middle` panic。每個案例啟動新程序，先以一次正常呼叫確認 uretprobe 已擷取正確返回值，再觸發 panic，每案例重複 3 次。兩種 unwinder 結果相同：static-pie musl（Rust 內建 LLVM libunwind，nightly-2026-09-28）與動態 musl 連結 `libgcc_s.so.1`（Alpine 3.20 rustc 1.78）。
+
+| 返回探針位置 | panic 來源 | 結果 |
+| --- | --- | --- |
+| `middle` | `inner` 或 `middle` | SIGABRT，stderr 為 `fatal runtime error: failed to initiate panic, error 5`，panic 呼叫無事件 |
+| `inner` | `inner` | 同上 |
+| `outer`（含 `catch_unwind`） | `inner` 或 `middle` | 存活並印出 `caught`，返回事件為捕捉後的返回值，之後的正常呼叫值與配對皆正確 |
+| `middle` 入口探針（對照） | `inner` 或 `middle` | 存活，事件皆正確 |
+
+error 5 為 `_URC_END_OF_STACK`：展開須經過的 frame 返回位址已被換成 `[uprobes]` 區域的 trampoline，unwinder 找不到該位址的展開資訊。客體 `dmesg` 無任何訊息。因此 FR-107 的返回值與耗時擷取只支援不展開的映像（`panic=abort`，且不含展開入口符號）；預設 panic=unwind 的 Rust 建置一律回覆 `unsupported_unwind`。`outer` 的存活結果只代表捕捉點位於被探測 frame 內時不受影響，閘門未據此放寬。未測試：glibc 目標、C++ 例外、`longjmp`、多執行緒同時展開、KVM 或實體機。[展開紀錄](../tests/acceptance/evidence/unwind-return.serial.log.gz)
+
 ## 相容性
 
-完整 DWARF、PIE、x86-64 little-endian 為本次測試組合。O1、O2、O3 均有入口、返回與原始碼行的成功案例。O0 的 stack home 在 prologue 寫入前回報 `unavailable`，同一行有多段不連續 PC 則回報 `ambiguous_location`。部署時須提供相符的核心 BTF、可用的 uprobe / kprobe PMU，以及所有可能 CPU 上的憑證撤銷監控。Phase 1 的 P1 項目中，`&str`、通用單層 `&T`、獨立符號檔、更多 CFI 規則及 LTO 組合保留至後續驗證。ARM64、非同步函式與 Web Dashboard 屬後續階段。
+完整 DWARF、PIE、x86-64 little-endian 為本次測試組合。O1、O2、O3 均有入口、返回與原始碼行的成功案例。O0 的 stack home 在 prologue 寫入前回報 `unavailable`，同一行有多段不連續 PC 則回報 `ambiguous_location`。返回值與耗時擷取（FR-107）只支援不展開的映像（`panic=abort`，且不含展開入口符號）；預設 panic=unwind 的 Rust 建置回覆 `unsupported_unwind`，因為展開穿過 uretprobe frame 會使目標 abort（見「返回探針與展開」）。部署時須提供相符的核心 BTF、可用的 uprobe / kprobe PMU，以及所有可能 CPU 上的憑證撤銷監控。Phase 1 的 P1 項目中，`&str`、通用單層 `&T`、獨立符號檔、更多 CFI 規則及 LTO 組合保留至後續驗證。ARM64、非同步函式與 Web Dashboard 屬後續階段。
 
 ## 先前版本的效能與發布門檻
 

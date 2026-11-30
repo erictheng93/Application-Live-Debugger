@@ -53,6 +53,8 @@ tests/session-e2e.sh
 
 返回探針只允許列在 `non_unwinding_functions` 的完整函式名稱。核准前須確認此函式及其呼叫鏈無法經 Rust panic、外部例外或其他非局部跳轉離開該 frame。可能展開的函式回覆 `unsupported_unwind`，仍可使用獲准的入口或原始碼行探針。測試用建置腳本對純 Rust 的 `calculate_total` 使用 `panic=abort` 並記錄其名稱，對可捕捉 panic 的 fixture 保留空清單。[建置範例](tests/acceptance/build-fixture.sh)
 
+返回值與耗時擷取（FR-107）只支援不展開的映像：以 `panic=abort` 建置，且 ELF 不含展開入口符號。預設 panic=unwind 的 Rust 建置即使列入 `non_unwinding_functions` 也回覆 `unsupported_unwind`。在 Linux 6.6.142 實測中，panic 的展開若穿過掛有 uretprobe 的 frame，unwinder 無法辨識 trampoline 返回位址，目標程序以 SIGABRT 結束（`failed to initiate panic, error 5`），LLVM libunwind 與 libgcc_s 皆然。[驗收紀錄](docs/phase-1-acceptance.md#返回探針與展開)
+
 ## 取得快照
 
 以 `actor_uid` 執行下列指令。先把政策中核准的單一欄位物件存為 `request.json`，可以加入 `duration_seconds` 與 `max_events`。預設取樣率為 1%。管理員可於 application 設定 `sample_percent`（百分比數字，範圍 0.01 至 100，最小刻度 0.01，例如高頻函式設 `0.3`，fixture 測試設 `100`）；超出範圍或不是 0.01 的倍數時拒絕整份政策。調低取樣不需額外核准，其他限額不變（PRD §7.1）。
