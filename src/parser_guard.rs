@@ -39,7 +39,6 @@ pub fn resolve(target: &Target, field: &Field, public_string: bool) -> Result<Re
         target.approval().build_evidence.as_ref(),
         &target.approval().artifact,
         &field.function,
-        returns,
     )?;
     let query = Query {
         field: field.clone(),
@@ -48,11 +47,6 @@ pub fn resolve(target: &Target, field: &Field, public_string: bool) -> Result<Re
         build_evidence: Some(BuildEvidence {
             sha256: target.approval().artifact.sha256.clone(),
             distinct_functions: [(canonical.to_owned(), approved_pc)].into(),
-            non_unwinding_functions: if returns {
-                vec![canonical.to_owned()]
-            } else {
-                Vec::new()
-            },
         }),
     };
     let argument = serde_json::to_string(&query).map_err(|_| "invalid_request")?;
@@ -93,6 +87,9 @@ pub fn resolve(target: &Target, field: &Field, public_string: bool) -> Result<Re
         return Err("invalid_pc");
     }
     validate(&parsed, field, public_string)?;
+    if returns && parsed.return_offsets != artifact.return_offsets(approved_pc, None)? {
+        return Err("invalid_pc");
+    }
     Ok(parsed)
 }
 
@@ -135,7 +132,8 @@ fn read_reply(child: &mut Child, timeout: Duration) -> Result<Resolution> {
     // Error strings from the child must never be copied into an external response.
     result.map_err(|s| match s.as_str() {
         "ambiguous_symbol" => "ambiguous_symbol",
-        "unsupported_unwind" => "unsupported_unwind",
+        "unsupported_return_flow" => "unsupported_return_flow",
+        "unsupported_tail_call" => "unsupported_tail_call",
         "ambiguous_location" => "ambiguous_location",
         "optimized_out" => "optimized_out",
         "unsupported_location" => "unsupported_location",
@@ -153,6 +151,11 @@ fn read_reply(child: &mut Child, timeout: Duration) -> Result<Resolution> {
 }
 
 fn validate(result: &Resolution, field: &Field, public_string: bool) -> Result<()> {
+    let returns = matches!(field.location, Location::FunctionReturn {});
+    let has_exits = !result.return_offsets.is_empty();
+    if returns != has_exits || result.return_offsets.len() > crate::resolver::MAX_RETURN_SITES {
+        return Err("invalid_pc");
+    }
     let w = result.byte_width;
     if !matches!(w, 1 | 2 | 4 | 8) {
         return Err("unsupported_type");
@@ -448,6 +451,7 @@ mod tests {
                 },
                 pc: 1,
                 file_offset: 1,
+                return_offsets: Vec::new(),
                 type_name: format!("{}{}", if signed { 'i' } else { 'u' }, width * 8),
                 byte_width: width,
                 operand: Operand::RegisterAddress {
@@ -476,11 +480,15 @@ mod tests {
             value_type: ValueType::Signed,
             pc: 1,
             file_offset: 1,
+            return_offsets: Vec::new(),
             type_name: "i64".into(),
             byte_width: 8,
             operand: Operand::Register(0),
         };
         validate(&result, &field, false).unwrap();
+        result.return_offsets = vec![2];
+        assert_eq!(validate(&result, &field, false), Err("invalid_pc"));
+        result.return_offsets.clear();
         result.type_name = "CANARY".into();
         assert_eq!(validate(&result, &field, false), Err("unsupported_type"));
         result.type_name = "c_string".into();

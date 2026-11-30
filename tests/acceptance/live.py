@@ -22,8 +22,9 @@ def unprivileged(uid):
 
 
 class Live:
-    def __init__(self, sample=100, fixture="./ald-fixture", fields=None, public_strings=None):
+    def __init__(self, sample=100, fixture="./ald-fixture", fields=None, public_strings=None, fixture_args=()):
         self.sample = sample
+        self.fixture_args = fixture_args
         self.binary = fixture
         self.fields = [ENTRY, LOCAL, RETURN] if fields is None else fields
         self.public_strings = [] if public_strings is None else public_strings
@@ -33,7 +34,7 @@ class Live:
         self.root = Path(self.tmp.name)
         self.root.chmod(0o755)
         self.env = {**os.environ, "ALD_SOCKET": str(self.root / "agent.sock")}
-        self.fixture = subprocess.Popen([self.binary], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        self.fixture = subprocess.Popen([self.binary, *self.fixture_args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         **unprivileged(TARGET))
         self.agent = None
         try:

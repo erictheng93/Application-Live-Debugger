@@ -15,13 +15,13 @@ strip = "none"
 [dependencies]
 gimli = { version = "0.34.0", default-features = false, features = ["read", "std"] }
 hex = "0.4.3"
-iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder"] }
+iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info"] }
 libc = "0.2.191"
 object = { version = "0.41.0", default-features = false, features = ["read", "elf", "std"] }
 regex = "1.13.2"
-rmcp = { version = "3.12.0", features = ["server", "transport-io"] }
+rmcp = { version = "3.12.0", default-features = false, features = ["server", "macros", "transport-io"] }
 rustc-demangle = "0.1.28"
-schemars = "1"
+schemars = { version = "1", default-features = false, features = ["derive", "std"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.10.9"

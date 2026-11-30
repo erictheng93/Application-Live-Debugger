@@ -20,13 +20,15 @@ pub enum Mode {
 }
 
 #[derive(Clone, Copy)]
-pub struct Plan {
+pub struct Plan<'a> {
     pub session_id: u64,
     pub pid: u32,
     pub uid: u32,
     /// The approved incarnation's starttime field from /proc/PID/stat (init time namespace).
     pub start_time_ticks: u64,
     pub file_offset: u64,
+    /// Sorted, verified ELF file offsets of reachable return instructions.
+    pub return_offsets: &'a [u64],
     pub duration_seconds: u8,
     pub max_events: u8,
     /// Units of 0.01%: 1 is 0.01%, 10_000 is every hit.
@@ -37,8 +39,16 @@ pub struct Plan {
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
-impl Plan {
+impl Plan<'_> {
     fn wire(self, now: u64, task: TaskLayout) -> Result<WirePlan, &'static str> {
+        if (self.mode == Mode::Return) == self.return_offsets.is_empty()
+            || self.return_offsets.len() > 64
+            || self.return_offsets.contains(&0)
+            || self.return_offsets.contains(&self.file_offset)
+            || self.return_offsets.windows(2).any(|w| w[0] >= w[1])
+        {
+            return Err("invalid_plan");
+        }
         let (operand, reg, argument) = match self.operand {
             Operand::Register(r) => (REGISTER, r, 0),
             Operand::RegisterBit(r) => (REGISTER_BIT, r, 0),
@@ -121,20 +131,69 @@ pub use kernel::verify_kernel;
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn rejects_register_truncation() {
-        let plan = Plan {
+    fn test_plan() -> Plan<'static> {
+        Plan {
             session_id: 1,
             pid: 1,
             uid: 1,
             start_time_ticks: 1,
             file_offset: 1,
+            return_offsets: &[],
             duration_seconds: 1,
             max_events: 1,
             sample_rate: 100,
             width: 4,
             mode: Mode::Scalar,
+            operand: Operand::Register(0),
+        }
+    }
+
+    #[test]
+    fn validates_return_sites_before_attachment() {
+        let task = TaskLayout {
+            leader: 8,
+            start: 16,
+        };
+        let plan = Plan {
+            mode: Mode::Return,
+            ..test_plan()
+        };
+        let full: Vec<_> = (2..=65).collect();
+        assert!(
+            Plan {
+                return_offsets: &full,
+                ..plan
+            }
+            .wire(10, task)
+            .is_ok()
+        );
+        let too_many: Vec<_> = (2..=66).collect();
+        for offsets in [&[][..], &[1], &[0, 2], &[2, 2], &[3, 2], &too_many] {
+            assert_eq!(
+                Plan {
+                    return_offsets: offsets,
+                    ..plan
+                }
+                .wire(10, task)
+                .err(),
+                Some("invalid_plan")
+            );
+        }
+        assert!(
+            Plan {
+                return_offsets: &[2],
+                ..test_plan()
+            }
+            .wire(10, task)
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn rejects_register_truncation() {
+        let plan = Plan {
             operand: Operand::Register(256),
+            ..test_plan()
         };
         let task = TaskLayout {
             leader: 8,

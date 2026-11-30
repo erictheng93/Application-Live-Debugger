@@ -14,17 +14,17 @@ case "$source" in
     fixtures/synchronous.rs) names='fixture_quantity ald_fixture::calculate_total' ;;
     fixtures/types.rs) names='observe_i8 observe_i16 observe_i32 observe_i64 observe_isize observe_u8 observe_u16 observe_u32 observe_u64 observe_usize observe_bool observe_text' ;;
     tests/acceptance/scope_fixture.rs) names='ald_fixture::scoped ald_fixture::unused ald_fixture::observe ald_fixture::first::duplicate ald_fixture::second::duplicate ald_first_name' ;;
-    tests/acceptance/unwind_fixture.rs) names='ald_fixture::maybe_unwind' ;;
+    tests/acceptance/unwind_fixture.rs) names='ald_fixture::maybe_unwind multi_return tail_return' ;;
     tests/protection/fixture.rs) names='fixture_quantity' ;;
     tests/locations/target.rs) names='location_fixture' ;; # Hand-authored unique assembly label.
     *) names=${ALD_FIXTURE_FUNCTIONS:?provide the reviewed fixture function names} ;;
 esac
 llvm_nm="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin/llvm-nm"
-python3 - "$llvm_nm" "$output" "$names" "$panic" "$source" <<'PYBUILD'
+python3 - "$llvm_nm" "$output" "$names" <<'PYBUILD'
 import hashlib, json, subprocess, sys
 from pathlib import Path
 
-nm, output, names, panic, source = sys.argv[1:]
+nm, output, names = sys.argv[1:]
 elf = Path(output)
 wanted = set(names.split())
 sites = {}
@@ -36,9 +36,6 @@ for row in subprocess.check_output([nm, '--demangle', '--format=posix', '--defin
         sites[parts[0]] = int(parts[2], 16)
 if sites.keys() != wanted or len(set(sites.values())) != len(sites):
     raise ValueError(f'missing or folded fixture names: {wanted - sites.keys()}')
-# Only this reviewed pure-Rust call graph gets a non-unwinding return approval.
-returns = ['ald_fixture::calculate_total'] if panic == 'abort' and source == 'fixtures/synchronous.rs' else []
 Path(output + '.ald-build.json').write_text(json.dumps({
-    'sha256': hashlib.sha256(elf.read_bytes()).hexdigest(), 'distinct_functions': sites,
-    'non_unwinding_functions': returns}) + '\n')
+    'sha256': hashlib.sha256(elf.read_bytes()).hexdigest(), 'distinct_functions': sites}) + '\n')
 PYBUILD

@@ -342,11 +342,8 @@ impl State {
                         json!({"status":"available","variable":grant.field.variable,"type":resolved.type_name,"location":grant.field.location,"pc":resolved.pc}),
                     ));
                 }
-                let cost = if matches!(grant.field.location, Location::FunctionReturn {}) {
-                    2
-                } else {
-                    1
-                };
+                let returns = matches!(grant.field.location, Location::FunctionReturn {});
+                let cost = if returns { 2 } else { 1 };
                 let id = self.next_id;
                 self.next_id = self.next_id.checked_add(1).ok_or("quota_exceeded")?;
                 let approval = &app.approval;
@@ -370,7 +367,7 @@ impl State {
                     cpu_limit: app.max_target_cpu_percent,
                     performance_trip,
                     protection_dir: self.protection_dir.clone(),
-                    returns: cost == 2,
+                    returns,
                     public_strings: public_strings
                         .map(|p| p.literals.clone())
                         .unwrap_or_default(),

@@ -19,7 +19,7 @@ tests/acceptance/run-benchmark.sh > target/acceptance/benchmark.serial.log 2>&1
 The `evidence/` directory retains gzipped serial logs from the local acceptance run. To regenerate the compact report after rerunning all three checks, run the following command with their captured serial logs.
 
 ```sh
-python3 tests/acceptance/report.py MATRIX_LOG BENCHMARK_LOG TRAP_FLOOR_LOG tests/acceptance/evidence
+python3 tests/acceptance/report.py --release MATRIX_LOG BENCHMARK_LOG TRAP_FLOOR_LOG target/release-evidence/report
 ```
 
 The report checks that the agent and eBPF object match across matrix and benchmark runs, and that the fixture matches the count-only comparison. It verifies every truth-table value and recomputes percentiles from the raw samples before writing the JSON summary and compressed logs. A stress window can include traffic after a session reaches its event budget. Check its stop reason and verified attachment before interpreting throughput. A failed performance gate remains visible in the report.
@@ -34,7 +34,7 @@ Run `tests/acceptance/run-benchmark.sh stress` for NFR-04 in the isolated guest.
 
 Build the host tool with `cargo build --locked --release --bin ald-artifact`. Run `python3 tests/parser_properties.py target/release/ald-artifact` to generate three optimized x86-64 ELF/DWARF images. Each run checks the resolved type, width and argument register against the generated Rust source. Pass `--seed N` to replay a run. On Linux, `cargo test --locked generated_scalar_plans -- --nocapture` exercises 4,096 generated operand plans through the production reply validator. Set `ALD_VALIDATOR_SEED` to replay the printed seed. `tests/parser-guard.sh` also exercises the sandboxed worker against the fixed corpus and 64 fresh DWARF mutations. Set `ALD_PARSER_SEED` to reproduce them.
 
-The matrix builds reviewed fixture functions with pinned nightly Rust, function merging disabled, and linker ICF disabled. Each fixture carries a SHA-256-bound site list. The folded O3 control uses the original compiler flags. The live suite verifies rejection for erased and retained aliases, and exercises a caught Rust panic with an active entry probe after the return request is rejected. Only the reviewed abort-mode synchronous function has a return-probe grant.
+The matrix builds reviewed fixture functions with pinned nightly Rust, function merging disabled, and linker ICF disabled. Each fixture carries a SHA-256-bound site list. The folded O3 control uses the original compiler flags. The live suite verifies rejection for erased and retained aliases, and checks ordinary return-site probes across a caught Rust panic, multiple exits and an explicitly rejected tail call.
 
 ## PIE/ASLR, language scope and PID scoping
 
@@ -44,4 +44,4 @@ The fixtures are Rust. `fixture_quantity` is an `extern "C"` function, so it exe
 
 `run-benchmark.sh link_inspection` shows the release agent holds exactly one `uprobe_multi` link. Linux 6.6 does not report the link's PID, so scoping is shown behaviourally (`PID_SCOPE_BEHAVIOUR`): a second process running the same executable makes 10 calls and none is captured.
 
-`benchmark.py` sends every requested call in a window (a slow window shows as a lower achieved rate, and under 99% of the offered rate marks the window insufficient). Warm-up length is `ALD_WARMUP_SECONDS` (default 10) and is recorded in `ENV`. The gate exits non-zero when any threshold fails or any pair is insufficient. `report.py` rejects logs whose sampling rate, TTL, budget, window or pair count differ from NFR-03 and records the accelerator; a result measured under TCG is labelled `native_result: false` and is never a native measurement. The former conflict between NFR-03 and the section 7.1 event budget is resolved in PRD §9.2.
+`benchmark.py` sends every requested call in a window (a slow window shows as a lower achieved rate, and under 99% of the offered rate marks the window insufficient). Warm-up length is `ALD_WARMUP_SECONDS` (default 10) and is recorded in `ENV`. Insufficient pairs fail in both modes. Hosted measurements warn on relative or absolute cost overruns. Release measurements enforce both. `report.py` rejects logs whose sampling rate, TTL, budget, window or pair count differ from NFR-03 and records the execution environment. Use `--release` to require five passing pairs from a clean release candidate measured directly on dedicated x86-64 Linux 6.6. The former conflict between NFR-03 and the section 7.1 event budget is resolved in PRD §9.2.

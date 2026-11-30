@@ -172,6 +172,7 @@ pub(super) fn start(job: Capture) -> Result<Live> {
         uid: job.target.approval().uid,
         start_time_ticks: job.target.approval().start_time_ticks,
         file_offset: spec.file_offset,
+        return_offsets: &spec.return_offsets,
         duration_seconds: job.seconds,
         max_events: job.events,
         sample_rate: job.sample,

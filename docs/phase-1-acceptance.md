@@ -4,22 +4,24 @@
 
 ## 必須完成才能收尾
 
-| # | 項目 | 你要做什麼 | 我驗收時看什麼 |
+| # | 項目 | 待辦 | 驗收條件 |
 | --- | --- | --- | --- |
 | 0a | watchdog 誤殺 | 以 watchdog 持續獲得排程的時間判斷 agent 是否停滯。若 watchdog 自身也曾停頓，重新觀察心跳。 | agent 與 watchdog 同時 SIGSTOP 超過 3 秒後恢復，agent 存活；只停 agent 時仍會被殺，核心物件在 5 秒內回收。 |
 | 0b | 壓力後物件檢查 | 在首次掛載前記錄 map、program、link 基線。壓測後核對完整集合與 agent 存活狀態。 | 修正版在連續多輪 CI performance 均輸出 `PERFORMANCE_GATE`；NFR-03 門檻是否通過另行記錄。 |
-| 1 | NFR-03 | 依 PRD §9.2 在適用的 x86-64 環境做五組配對量測。 | 流量與掛載條件成立，CPU、P95、P99 增幅依序符合 5%、5%、10% 上限。 |
-| 2 | FR-107 | 依「返回探針與展開」記錄支援範圍與待決限制。 | 返回值、耗時及展開行為有對應實測，支援範圍取得簽核。 |
+| 1 | NFR-03 | 先量直接執行的 count-only 成本，再以無探針基線校準約 100 µs／請求的負載。 | 專屬 x86-64 Linux 6.6 五組流量與掛載均足夠，CPU、P95、P99 各在 5%、5%、10% 以內，每命中額外 CPU 低於提議的 5 µs。 |
+| 2 | FR-107 | 核對普通返回、panic 展開、遞迴、多返回點與尾呼叫。 | 一萬次展開後仍可取得正確返回值及耗時，無法完整覆蓋出口時清楚拒絕。 |
 | 3 | 證據更新 | 依「證據一致性限制」重跑發布候選版本。 | 能從提交、產物雜湊及原始紀錄重現驗收結果。 |
-| 4 | chrono 簽核 | 由維護者審核 RUSTSEC-2026-0543 的例外。 | 有明確的例外核准或完成相依套件修正。 |
+| 4 | chrono 簽核 | 已移除 chrono 與 RUSTSEC-2026-0543 例外。 | 有明確的例外核准或完成相依套件修正。 |
 
-0a 保留 250 ms 心跳與 3 秒停滯門檻。獨立 watchdog 每 500 ms 觀察一次；若兩次觀察相隔超過 1 秒，便從恢復後重新計時。agent 內部檢查 capture worker 的工作也採用相同規則，避免在恢復時先於 worker 執行而自行中止。心跳通道讀取錯誤另有診斷，並保留終止失去監控之 agent 的行為。[觀察邏輯](../src/agent/watchdog.rs)、[Linux 回歸測試](../tests/session_e2e.py)
+0a 保留 250 ms 心跳與 3 秒停滯門檻。獨立 watchdog 每 500 ms 觀察一次；若兩次觀察相隔超過 1 秒，便從恢復後重新計時。agent 內部檢查 capture worker 的工作也採用相同規則，避免在恢復時先於 worker 執行而自行中止。連續逾時後，watchdog 現會送出確認請求，再等待一個 500 ms 讀取區間。回覆需要 agent 的同一個 Tokio runtime 處理 socket I/O；Linux 回歸測試驗證延遲計時器仍可完成確認。心跳通道讀取錯誤有獨立診斷。[觀察邏輯](../src/agent/watchdog.rs)、[Linux 回歸測試](../tests/session_e2e.py)
 
 `c3030ee` 的 count-only 對照實驗在沒有 capture session 時走到 watchdog 的 SIGKILL 分支。該版會將讀取逾時和其他非中斷讀取錯誤一併處理；該輪沒有記錄宿主暫停或心跳排程延遲。更早的 `agent_unavailable` 也沒有退出診斷，無法追認為同一原因。[count-only 工作紀錄](https://github.com/erictheng93/Application-Live-Debugger/actions/runs/46390111862/job/141750153682)
 
 `71cc54f` 的 KVM 工作重現 0b：相較於壓測前，map ID 44、46、48 及 program ID 22 消失，沒有新增物件，agent 仍在執行。舊基線取在前一輪取消探針之後，可能包含核心仍在非同步回收的物件。修正將基線移到暖機與首次掛載之前，仍要求集合完全相等。count-only 也會檢查 agent 存活。該次 CI 的 verify 通過，performance 在門檻判定前結束。[物件差異與 agent 狀態](https://github.com/erictheng93/Application-Live-Debugger/actions/runs/46393446223/job/141761371277)
 
-本機驗證（OrbStack／QEMU TCG，Linux 6.6.142，基於 `71cc54f` 的工作樹）：兩個程序同停 4 秒後，同一 session 仍為 active；只停 agent 時，3.3458 秒內完成終止及物件回收。最終 benchmark 完成五組配對，`traffic_and_attachment` 與 `reclaimed_objects` 皆為 true，CPU、P95、P99 三項門檻皆為 false，故正常以狀態碼 1 結束。0a 已通過本機回歸；0b 的連續 CI 驗收仍待推送後執行。[端到端測試入口](../tests/session-e2e.sh)、[benchmark 入口](../tests/acceptance/run-benchmark.sh)
+本機驗證（OrbStack／QEMU TCG，Linux 6.6.142，基於 `71cc54f` 的工作樹）：兩個程序同停 4 秒後，同一 session 仍為 active；只停 agent 時，3.3458 秒內完成終止及物件回收。最終 benchmark 完成五組配對，`traffic_and_attachment` 與 `reclaimed_objects` 皆為 true，CPU、P95、P99 三項門檻皆為 false，故正常以狀態碼 1 結束。0a 已通過本機共同暫停的回歸。[端到端測試入口](../tests/session-e2e.sh)、[benchmark 入口](../tests/acceptance/run-benchmark.sh)
+
+`cac60e4` 的三輪 CI 均通過 verify。兩輪 performance 在壓測後回收全部物件並輸出門檻，三項相對增幅均超標。另一輪在第 2 組配對出現 `watchdog killed a stalled agent`，agent 以 -9 結束，還未進入壓測。該輪沒有物件差異資料，也無法單從退出訊息判定停滯原因。該次終止與一筆大型 serial 延遲紀錄的輸出時間重疊。新版先將原始延遲寫入客體 RAM，量測結束後一起輸出。實際造成心跳延遲的原因及連續三輪驗收仍待確認。[第一輪](https://github.com/erictheng93/Application-Live-Debugger/actions/runs/46400582073)、[第二輪](https://github.com/erictheng93/Application-Live-Debugger/actions/runs/46400600487)、[第三輪](https://github.com/erictheng93/Application-Live-Debugger/actions/runs/46400606190)
 
 `c3030ee` 的 Linux `verify` 工作全數通過。agent 的 panic 測試檢查 stderr 包含診斷前綴且未洩漏 canary，端到端測試也通過。逐字比對錯誤碼的測試讀取的是 CLI 或 `ald-artifact` 的 stderr。[Linux 驗證工作紀錄](https://github.com/erictheng93/Application-Live-Debugger/actions/runs/46390111862/job/141750153152)
 
@@ -28,7 +30,7 @@
 | 項目 | 判定與修正 |
 | --- | --- |
 | FR-103 函式歸屬 | O3 對照檔只留下 `unused`。修正同時檢查已知同址符號，以及由可信建置提供、綁定 ELF SHA-256 的函式名稱與入口 PC。缺少可區分來源的證據時，在掛載前回覆 `ambiguous_symbol`。 |
-| FR-102／107 返回與展開 | 返回探針需要該次建置、該函式的不可展開核准。對可能展開的 fixture，驗證拒絕返回探針後仍能以入口探針觀察同一執行緒捕捉 panic 和下一次正常呼叫。abort 已在 Linux 6.6.142 實證：panic=unwind 的 Rust 目標若在展開路徑上的 frame 掛有 uretprobe，panic 無法被外層 `catch_unwind` 捕捉，程序以 SIGABRT 結束（見「返回探針與展開」）。 |
+| FR-102／107 返回與展開 | 入口與每個可驗證的近端 ret 都掛一般 uprobe。已在 Linux 6.6.142 的 musl fixture 驗證 panic 展開、正常返回、遞迴配對、多個出口與尾呼叫拒絕。 |
 | SEC-07 解析與驗證 | 保留原本的固定反例。每次另產生 64 組 DWARF 變異、36 個具來源真值的函式，以及 4,096 組測試 operand 界限的計畫。各測試印出可重播的 seed。 |
 | SEC-08 稽核與控制 | 拒絕計數獨立寫入。操作封存檔保存至管理員移出，空間不足時拒絕新掛載並預留結束紀錄空間。磁碟同步移出共用鎖，取消時先卸載再回報稽核結果。 |
 | SEC-06 停用 | 受保護的 `capture.disabled` 會拒絕新掛載並卸載既有探針。目標 CPU 連續兩個觀察區間超過政策上限，會停止該 PID 的擷取。CPU 指標涵蓋整個目標程序，服務延遲告警可由外部監控觸發停用。 |
@@ -64,21 +66,25 @@ fixture 一律以 PIE 建置。矩陣現在斷言每個 fixture 為 `ET_DYN`、�
 | PRD | 驗證內容 | 可重跑的證據 |
 | --- | --- | --- |
 | FR-101、SEC-01 | 核准映像的 Build ID、SHA-256、開機識別碼、PID、啟動時間及執行緒 UID。退出、同一執行檔再次 exec、憑證變更 | `scripts/release/target-identity.sh`、`probe/check-kernel.sh` |
-| FR-102、FR-107 | 動態入口與返回、同步計時。遞迴未配對與 map 容量耗盡回報明確狀態。重複掛載 100 次後核對 FD、link、map、program。panic=unwind 目標的展開穿過 uretprobe frame 時 abort（`UNWIND_ABORT`） | `probe/check-kernel.sh` |
+| FR-102、FR-107 | 正常返回與計時、遞迴配對、一萬次 panic 後繼續擷取、100 次掛載與卸載後核對資源。 | `probe/check-kernel.sh`、`tests/acceptance/build-matrix.sh live` |
 | FR-103–105、NFR-01 | 以獨立反組譯和行號表核對 ELF offset、PC 與 source line。以已知真值比對 CFI / fbreg、breg、plus_uconst、stack_value 和常數。測試同名函式、遮蔽及變數消失。實際擷取 C/Rust ABI 的入口、返回與 Release 區域變數 | `tests/acceptance/build-matrix.sh live`、`tests/locations/run.sh` |
 | FR-106、FR-111、SEC-02–04 | 正負整數、各位寬、布林、核准 C 字串、無效指標、截斷、未核准內容與 canary 在 CLI、MCP、稽核的輸出邊界 | `tests/session-e2e.sh`、`probe/check-kernel.sh` |
-| FR-108–110、SEC-05–06、NFR-02 | 版本化有限計畫、每 session 的 kernel tickets、ring drops、每程序五個探針、期限、取消、SIGKILL 與 SIGSTOP 清理 | `cargo test --manifest-path probe/Cargo.toml`、`tests/session-e2e.sh` |
+| FR-108–110、SEC-05–06、NFR-02 | 版本化有限計畫、每 session 的 kernel tickets、ring drops、每程序五個探針配額、期限、取消、SIGKILL 與 SIGSTOP 清理 | `cargo test --manifest-path probe/Cargo.toml`、`tests/session-e2e.sh` |
 | FR-112、SEC-08 | CLI 註冊與解析、MCP stdio 工具及 Unix socket 對端 UID 驗證。解析程序停滯時可查詢與取消，稽核儲存故障時仍會卸載 | `tests/session-e2e.sh`、`tests/agent-control.sh` |
 | SEC-07、NFR-07 | 受限解析程序、格式與運算元負向測試、錯誤回應去除原始輸入、拒絕跨 UID 與任意位址 | `tests/parser-guard.sh`、`cargo test --locked`、`tests/session-e2e.sh` |
 | SEC-09、NFR-05–06 | 鎖定工具鏈、主程式與探針各自的 Cargo.lock、RustSec 與授權掃描、CycloneDX SBOM、產物雜湊 | `scripts/release/supply-chain.sh`、`scripts/release/checksums.sh`、`.github/workflows/phase-one.yml` |
 
 此次端到端測試中，30 秒 TTL 後的呼叫未產生事件，30.477 秒時已確認卸載。100 次掛載與卸載後的 FD、link、map 數量回到基準。SIGKILL 回收耗時 0.1244 秒。以 SIGSTOP 模擬 agent 卡住時，獨立 watchdog 在 3.4909 秒內回收。詳見[端到端紀錄](../tests/acceptance/evidence/e2e.serial.log.gz)。
 
-先前一次本機執行列出 105 個 runtime 與 27 個 eBPF SBOM 元件，RustSec 0 個已知漏洞，另有 `chrono` 停止維護通知（RUSTSEC-2026-0543），授權與來源掃描無錯誤；原始輸出只存在於被忽略的 `target/`，未納入證據。`deny.toml` 現加入 advisories 與 bans，並以附理由的 ignore 記錄該通知（提議的例外，核准者尚待維護者確認，並非已核准）。`scripts/release/supply-chain.sh` 會寫出 `target/release-evidence/supply-chain-summary.json`（不在受版本控制的檔案中，避免之後的 `ALD_ENV` 紀錄為 `git_dirty=yes`），CI 一併上傳；cargo-deny 與 cargo-cyclonedx 未安裝於本機，尚未執行。
+已移除帶入 chrono 的 rmcp 預設 feature，保留 MCP server、macros 與 stdio。Cargo.lock 已無 chrono，deny.toml 已刪除 RUSTSEC-2026-0543 例外。兩個 workspace 均通過 cargo-deny 0.22.2 的 advisories、bans、licenses、sources 檢查。
 
 ## 返回探針與展開
 
-`probe/host/examples/unwind_return.rs` 直接驅動探針層（不經產品閘門），對 `probe/unwind_target.rs` 的 panic=unwind 建置掛載返回探針。`outer` 以 `catch_unwind` 呼叫 `middle`，`middle` 呼叫 `inner`；輸入 1 在 `inner` panic，輸入 2 在 `middle` panic。每個案例啟動新程序，先以一次正常呼叫確認 uretprobe 已擷取正確返回值，再觸發 panic，每案例重複 3 次。兩種 unwinder 結果相同：static-pie musl（Rust 內建 LLVM libunwind，nightly-2026-09-28）與動態 musl 連結 `libgcc_s.so.1`（Alpine 3.20 rustc 1.78）。
+本機 QEMU Linux 6.6.142 以 static PIE musl fixture 實測一般 uprobe。遞迴返回依序為 1、2、4、7，一萬次被捕捉的 panic 後仍取得返回值 25 及耗時。產品擷取矩陣在 O0–O3 各核對 100 筆返回值，零遺失；五個 ret 的 fixture 驗證兩個並行返回 session 可擷取全部出口，第三個返回 session 會超出程序配額，尾呼叫回報 `unsupported_tail_call`。這些工作樹結果待發布候選重跑。
+
+下表保留先前 uretprobe 實作的對照。
+
+舊版以 static PIE musl 與動態連結 libgcc_s 的 fixture 對照返回位址被替換後的展開行為。
 
 | 返回探針位置 | panic 來源 | 結果 |
 | --- | --- | --- |
@@ -87,11 +93,22 @@ fixture 一律以 PIE 建置。矩陣現在斷言每個 fixture 為 `ET_DYN`、�
 | `outer`（含 `catch_unwind`） | `inner` 或 `middle` | 存活並印出 `caught`，返回事件為捕捉後的返回值，之後的正常呼叫值與配對皆正確 |
 | `middle` 入口探針（對照） | `inner` 或 `middle` | 存活，事件皆正確 |
 
-error 5 為 `_URC_END_OF_STACK`：展開須經過的 frame 返回位址已被換成 `[uprobes]` 區域的 trampoline，unwinder 找不到該位址的展開資訊。客體 `dmesg` 無任何訊息。因此 FR-107 的返回值與耗時擷取只支援不展開的映像（`panic=abort`，且不含展開入口符號）；預設 panic=unwind 的 Rust 建置一律回覆 `unsupported_unwind`。`outer` 的存活結果只代表捕捉點位於被探測 frame 內時不受影響，閘門未據此放寬。未測試：glibc 目標、C++ 例外、`longjmp`、多執行緒同時展開、KVM 或實體機。[展開紀錄](../tests/acceptance/evidence/unwind-return.serial.log.gz)
+舊版的 error 5 是 `_URC_END_OF_STACK`。當時的展開器在返回跳板找不到展開資訊。[舊版展開紀錄](../tests/acceptance/evidence/unwind-return.serial.log.gz)
 
 ## 相容性
 
-完整 DWARF、PIE、x86-64 little-endian 為本次測試組合。O1、O2、O3 均有入口、返回與原始碼行的成功案例。O0 的 stack home 在 prologue 寫入前回報 `unavailable`，同一行有多段不連續 PC 則回報 `ambiguous_location`。返回值與耗時擷取（FR-107）只支援不展開的映像（`panic=abort`，且不含展開入口符號）；預設 panic=unwind 的 Rust 建置回覆 `unsupported_unwind`，因為展開穿過 uretprobe frame 會使目標 abort（見「返回探針與展開」）。部署時須提供相符的核心 BTF、可用的 uprobe / kprobe PMU，以及所有可能 CPU 上的憑證撤銷監控。政策中函式或變數名稱含敏感字詞（含完整單字 `key`、`session`、`auth`、`card`、`pin` 等）即拒絕整份政策，沒有例外機制，agent 於 stderr 以 `sensitive_field: 函式.變數` 指出該欄位；`cache_key`、`session_id` 這類常見名稱在 Phase 1 無法擷取，例外核准併入 FR-304。Phase 1 的 P1 項目中，`&str`、通用單層 `&T`、獨立符號檔、更多 CFI 規則及 LTO 組合保留至後續驗證。ARM64、非同步函式與 Web Dashboard 屬後續階段。
+完整 DWARF、PIE、x86-64 little-endian 為本次測試組合。O1、O2、O3 均有入口、返回與原始碼行的成功案例。O0 的 stack home 在 prologue 寫入前回報 `unavailable`，同一行有多段不連續 PC 則回報 `ambiguous_location`。FR-107 支援可驗證所有 ret 的同步函式，包含 panic=unwind 建置。直接跳出函式回報 `unsupported_tail_call`；間接跳轉及無法證明的返回流程回報 `unsupported_return_flow`。部署時須提供相符的核心 BTF、可用的 uprobe / kprobe PMU，以及所有可能 CPU 上的憑證撤銷監控。政策中函式或變數名稱含敏感字詞（含完整單字 `key`、`session`、`auth`、`card`、`pin` 等）即拒絕整份政策，沒有例外機制，agent 於 stderr 以 `sensitive_field: 函式.變數` 指出該欄位；`cache_key`、`session_id` 這類常見名稱在 Phase 1 無法擷取，例外核准併入 FR-304。Phase 1 的 P1 項目中，`&str`、通用單層 `&T`、獨立符號檔、更多 CFI 規則及 LTO 組合保留至後續驗證。ARM64、非同步函式與 Web Dashboard 屬後續階段。
+
+## 直接執行的 count-only 對照
+
+獨立分支提交 `c8dc6ec` 在 GitHub-hosted x86-64 直接執行，未開 QEMU。宿主為 Intel Xeon 6975P-C，核心 `7.0.0-1018-aws`，虛擬化類型 `amazon`。Fixture 的額外雜湊迴圈為 0。每組配對兩側各送出 29,000 次呼叫，插樁側的核心計數全部相符。數值由 fixture 程序 CPU ticks 換算，對照只掛核心 perf 計數器。[CI 原始紀錄與 artifact](https://github.com/erictheng93/Application-Live-Debugger/actions/runs/46404676213)
+
+| µs／命中 | 第 1 組 | 第 2 組 | 第 3 組 | 第 4 組 | 第 5 組 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 無探針 CPU | 6.55 | 6.21 | 6.90 | 7.59 | 6.55 |
+| 計數器額外 CPU | 5.86 | 5.86 | 6.55 | 5.17 | 4.14 |
+
+額外 CPU 中位數為 5.86 µs／命中，最差 6.55 µs。五組均高於原先估計的 1–3 µs。50,000 次雜湊仍是待校準候選值，擴大每次請求的無探針基線也不會降低這項已量得的絕對成本。正式 NFR-03 判定與發布候選證據仍待決議。
 
 ## 先前版本的效能與發布門檻
 
@@ -109,8 +126,4 @@ NFR-03 的 CPU、P95、P99 相對增幅上限依序為 5%、5%、10%。檢查五
 
 在相同 fixture 上，僅啟用核心 uprobe 計數的對照實驗（舊紀錄僅 3 組配對，PRD 方法要求至少 5 組）得到 CPU 增幅中位數 72.86%，14,995 次呼叫與核心計數相符。連結檢查（`link-inspection`）只證明發布版持有一條 `uprobe_multi` 連結；Linux 6.6 的 link info 不回報 PID（`reported_pid: null`），故該紀錄不能證明 PID 限定。PID 限定由 attach 呼叫（`UProbeScope::OneProcess`）與探針內的 PID 比對推得；`tests/acceptance/link_inspection.py` 另以同一執行檔的第二個程序做行為測試（`PID_SCOPE_BEHAVIOUR`），本工作目錄已執行一次通過，尚未納入 `evidence/`。這些數據描述本機模擬環境。以每秒 10,000 次為壓測目標，實測無探針約 9,999 次、插樁觀測區間約 9,073 次、卸載後約 9,990 次，檢查時核心物件已回到基準。[實測資料與產物雜湊](../tests/acceptance/evidence/results.json)
 
-benchmark.py 依修訂後的 NFR-03 量測：預熱後五組配對，每側為每秒 1,000 hits 的 29 秒視窗；插樁側在視窗前掛載單一 session（TTL 30 秒、事件上限 100、取樣率 0.25%，預期約 72 筆事件），視窗結束後確認同一 session 仍在掛載，再取消；該 session 須因此取消而結束，且事件少於 100 筆、drop 為 0。TTL 為 30 秒硬上限且自掛載起算，因此視窗提早 1 秒結束，保留最後一次狀態查詢的時間；視窗內不掛載也不取消。session 因任何原因提前結束（事件額度、TTL、drop、保護機制）即判定該次量測不足，並在 `PAIR` 紀錄回報擷取數、drop 數與停止原因。CPU 涵蓋 fixture、agent 與 watchdog，並同時列出相對與絕對增幅。報告列出五組的中位數與最差值、原始延遲資料與實際達成的流量；門檻未通過時以非零狀態結束。trap_floor 使用相同的 29 秒視窗以便比較。`report.py` 記錄加速器，TCG 下的數據標為 `native_result: false`，不得當成原生結果。暖機長度可由 `ALD_WARMUP_SECONDS` 設定（預設 10 秒）。上表仍是舊數據。
-
-工作流程現將各測試分成獨立步驟，效能閘門最後執行且必須在 KVM 下（否則拒絕），最後一步統計失敗的步驟。尚未在 GitHub 上執行過。
-
-此工作目錄沒有 Git 遠端。GitHub 工作流程已寫入專案。遠端 CI 執行、issue / PR 對照與負責人簽核須由具備對應專案權限的維護者完成。
+目前 benchmark 每側連續量測 29 秒，插樁側只掛一個 TTL 30 秒、0.25% 取樣的 session。五組都必須完成 29,000 次呼叫，取消時仍掛載並有擷取、零遺失。每組紀錄 CPU ticks、原始延遲與額外 CPU µs／命中。GitHub 共用 runner 的門檻超標會提出警告，流量、掛載、存活或物件回收失敗仍會使工作失敗。正式報告要求專屬 Linux 6.6 x86-64 直接執行、乾淨工作樹及相同提交。

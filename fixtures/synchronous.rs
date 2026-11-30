@@ -15,7 +15,29 @@ pub fn calculate_total(quantity: i64) -> i64 {
     subtotal + 3
 }
 
+#[inline(never)]
+fn reference_work(sequence: u32, iterations: u32) {
+    let mut hash = u64::from(sequence);
+    for _ in 0..iterations {
+        hash = black_box((hash ^ (hash >> 17)).wrapping_mul(0x9e37_79b1_85eb_ca87));
+    }
+    black_box(hash);
+}
+
 fn main() -> io::Result<()> {
+    let mut args = std::env::args().skip(1);
+    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "expected --work-iterations N");
+    let iterations = match args.next().as_deref() {
+        None => 0,
+        Some("--work-iterations") => args
+            .next()
+            .and_then(|n| n.parse::<u32>().ok())
+            .ok_or_else(invalid)?,
+        _ => return Err(invalid()),
+    };
+    if args.next().is_some() {
+        return Err(invalid());
+    }
     let mut output = io::BufWriter::new(io::stdout().lock());
     for input in io::stdin().lock().lines() {
         let sequence: u32 = input?
@@ -23,6 +45,9 @@ fn main() -> io::Result<()> {
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "expected a u32 sequence"))?;
         let quantity = fixture_quantity(black_box(sequence));
         let total = calculate_total(black_box(quantity));
+        if iterations != 0 {
+            reference_work(sequence, iterations);
+        }
         writeln!(output, "{sequence},{quantity},{total}")?;
         output.flush()?;
     }

@@ -1,4 +1,3 @@
-//! panic=unwind target: Rust unwinds cross frames whose return address a uretprobe replaced.
 use std::{
     fs,
     hint::black_box,
@@ -7,14 +6,19 @@ use std::{
 };
 
 #[inline(never)]
+#[unsafe(no_mangle)]
 fn inner(n: u64) -> u64 {
     if n == 1 {
         panic!("inner unwind");
+    }
+    if n == 8 {
+        std::thread::sleep(std::time::Duration::from_millis(2));
     }
     black_box(n) * 3
 }
 
 #[inline(never)]
+#[unsafe(no_mangle)]
 fn middle(n: u64) -> u64 {
     if n == 2 {
         panic!("middle unwind");
@@ -23,6 +27,7 @@ fn middle(n: u64) -> u64 {
 }
 
 #[inline(never)]
+#[unsafe(no_mangle)]
 fn outer(n: u64) -> u64 {
     panic::catch_unwind(|| middle(black_box(n))).unwrap_or(u64::MAX)
 }
@@ -41,7 +46,20 @@ fn file_offset(pc: usize) -> u64 {
     panic!("no executable mapping")
 }
 
+#[inline(never)]
+fn at_depth(depth: usize, n: u64) -> u64 {
+    let pad = [black_box(n); 8];
+    let result = if depth == 0 {
+        outer(n)
+    } else {
+        at_depth(depth - 1, n)
+    };
+    black_box(&pad);
+    result
+}
+
 fn main() {
+    panic::set_hook(Box::new(|_| {}));
     println!(
         "ready {} {} {}",
         file_offset(outer as *const () as usize),
@@ -49,7 +67,19 @@ fn main() {
         file_offset(inner as *const () as usize)
     );
     for line in io::stdin().lock().lines() {
-        match outer(line.unwrap().parse().unwrap()) {
+        let line = line.unwrap();
+        let result = match line.as_str() {
+            "storm" => {
+                for i in 0..10_000 {
+                    assert_eq!(at_depth(i % 192, 1), u64::MAX);
+                }
+                println!("caught 10000");
+                continue;
+            }
+            "recover" => at_depth(224, 8),
+            _ => outer(line.parse().unwrap()),
+        };
+        match result {
             u64::MAX => println!("caught"),
             v => println!("{v}"),
         }

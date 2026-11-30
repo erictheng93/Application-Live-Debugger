@@ -11,9 +11,9 @@ use aya_ebpf::{
         bpf_get_prandom_u32, bpf_ktime_get_ns, bpf_probe_read_kernel, bpf_probe_read_user,
         bpf_probe_read_user_str_bytes,
     },
-    macros::{kprobe, map, raw_tracepoint, uprobe, uretprobe},
-    maps::{Array, HashMap, Queue, RingBuf},
-    programs::{ProbeContext, RawTracePointContext, RetProbeContext},
+    macros::{kprobe, map, raw_tracepoint, uprobe},
+    maps::{Array, LruHashMap, Queue, RingBuf},
+    programs::{ProbeContext, RawTracePointContext},
 };
 use core::{
     intrinsics::{AtomicOrdering, atomic_xadd},
@@ -34,7 +34,7 @@ static COUNTS: Array<u64> = Array::with_max_entries(2, 0);
 #[map]
 static EVENTS: RingBuf = RingBuf::with_byte_size(16_384, 0);
 #[map]
-static CALLS: HashMap<u64, [u64; 2]> = HashMap::with_max_entries(128, 0);
+static CALLS: LruHashMap<[u64; 2], u64> = LruHashMap::with_max_entries(128, 0);
 
 #[raw_tracepoint]
 pub fn revoke_exec(_: RawTracePointContext) -> u32 {
@@ -249,11 +249,11 @@ pub fn observe(ctx: ProbeContext) -> u32 {
         let thread = bpf_get_current_pid_tgid();
         if allowed(plan, now, thread) {
             if plan.mode == RETURN {
-                // Keep the outer frame across recursion. Its return stack pointer identifies it.
-                let sp = unsafe { (*ctx.regs).rsp };
-                let previous = CALLS.get_ptr(&thread).map(|p| unsafe { (*p)[1] });
-                if previous.is_none_or(|old| sp >= old) {
-                    let _ = CALLS.insert(&thread, &[now, sp], 0);
+                // The stack slot is distinct at each recursive depth. Reuse after an
+                // unwind replaces its timestamp, and untouched slots age out of the LRU.
+                let key = [thread, unsafe { (*ctx.regs).rsp }];
+                if CALLS.insert(&key, &now, 0).is_err() {
+                    let _ = CALLS.remove(&key);
                 }
             } else {
                 let _ = emit(plan, ctx.regs, None, now);
@@ -263,21 +263,20 @@ pub fn observe(ctx: ProbeContext) -> u32 {
     0
 }
 
-#[uretprobe(multi)]
-pub fn observe_return(ctx: RetProbeContext) -> u32 {
+#[uprobe(multi)]
+pub fn observe_exit(ctx: ProbeContext) -> u32 {
     if let Some(plan) = PLAN.get(0) {
         let now = unsafe { bpf_ktime_get_ns() };
         let thread = bpf_get_current_pid_tgid();
         if plan.mode == RETURN && allowed(plan, now, thread) {
-            let sp = unsafe { (*ctx.regs).rsp };
-            let duration = CALLS.get_ptr(&thread).and_then(|p| {
-                let [start, entry_sp] = unsafe { *p };
-                if entry_sp.checked_add(8) == Some(sp) {
-                    let _ = CALLS.remove(&thread);
-                    now.checked_sub(start)
-                } else {
-                    None
-                }
+            // The ordinary probe runs before RET pops the frame's return address.
+            let key = [thread, unsafe { (*ctx.regs).rsp }];
+            let duration = CALLS.get_ptr(&key).and_then(|p| {
+                let start = unsafe { p.read_volatile() };
+                // Concurrent LRU eviction can recycle a value slot. Only report a
+                // timestamp if this thread still owns the entry at removal.
+                CALLS.remove(&key).ok()?;
+                now.checked_sub(start)
             });
             if sampled(plan) {
                 let _ = emit(plan, ctx.regs, duration, now);

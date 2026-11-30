@@ -52,7 +52,8 @@ pub const ERROR_CODES: &[&str] = &[
     // Resolver outcomes beyond §9.1 (FR-103..FR-105, SEC-07).
     "unavailable",
     "ambiguous_location",
-    "unsupported_unwind",
+    "unsupported_tail_call",
+    "unsupported_return_flow",
     "invalid_pc",
     "malformed_elf",
     "malformed_dwarf",
@@ -303,7 +304,7 @@ mod tests {
             "redacted",
         ];
         assert_eq!(&ERROR_CODES[..prd.len()], prd);
-        assert_eq!(ERROR_CODES.len(), 42);
+        assert_eq!(ERROR_CODES.len(), 43);
         let unique: std::collections::HashSet<_> = ERROR_CODES.iter().collect();
         assert_eq!(unique.len(), ERROR_CODES.len());
         // A crashed or misbehaving resolver is distinguishable from an agent failure.

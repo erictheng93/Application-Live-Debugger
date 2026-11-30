@@ -4,10 +4,6 @@
 version = 2
 yanked = "deny"
 unmaintained = "all"
-# Every ignore needs a reason and an approver (SEC-09: 例外需具理由與核准).
-ignore = [
-    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained (no vulnerability). Reached only transitively through rmcp 3.12.0 and schemars 1.2.3, which cannot be changed without editing Cargo.toml dependencies. Proposed exception, review by 2027-03-01; approver: pending maintainer sign-off (not yet approved)." },
-]
 
 [bans]
 multiple-versions = "warn"

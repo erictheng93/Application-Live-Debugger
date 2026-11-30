@@ -4,10 +4,10 @@ use crate::{
     request::Location,
 };
 use gimli::{self as g, AttributeValue as A, EndianSlice, LittleEndian, Operation};
-use iced_x86::{Code, Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register as X};
-use object::{
-    Object, ObjectSection, ObjectSegment, ObjectSymbol, SectionKind, SegmentFlags, SymbolKind,
+use iced_x86::{
+    Code, Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register as X,
 };
+use object::{Object, ObjectSection, ObjectSymbol, SectionKind, SymbolKind};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -43,6 +43,8 @@ pub struct Resolution {
     pub value_type: ValueType,
     pub pc: u64,
     pub file_offset: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub return_offsets: Vec<u64>,
     pub type_name: String,
     pub byte_width: u8,
     pub operand: Operand,
@@ -596,16 +598,120 @@ fn home_written(
     })
 }
 
-/// Symbols through which a process can start unwinding its own stack.
-const UNWIND_ENTRY_POINTS: [&[u8]; 5] = [
-    b"_Unwind_RaiseException",
-    b"_Unwind_ForcedUnwind",
-    b"_Unwind_Resume_or_Rethrow",
-    b"__cxa_throw",
-    b"__cxa_rethrow",
-];
+pub const MAX_RETURN_SITES: usize = 64;
+const MAX_RETURN_BODY_BYTES: u64 = 65_536;
+
+/// Validate every instruction boundary and ordinary exit. Check even unreachable
+/// instructions: exception landing pads can have no incoming ordinary CFG edge.
+fn decode_return_offsets(
+    code: &[u8],
+    entry: u64,
+    file_offset: u64,
+    trap_after_body: bool,
+) -> Result<Vec<u64>> {
+    let end = entry.checked_add(code.len() as u64).ok_or("invalid_pc")?;
+    let mut insns = BTreeMap::new();
+    for i in Decoder::with_ip(64, code, entry, DecoderOptions::NONE) {
+        if i.is_invalid() {
+            return Err("unsupported_return_flow");
+        }
+        insns.insert(i.ip(), i);
+    }
+    let mut budget = 2_000_000;
+    let states = frames(&insns, entry, &mut budget)?;
+    let mut exits = Vec::new();
+    for (ip, i) in &insns {
+        match i.flow_control() {
+            FlowControl::Return if matches!(i.code(), Code::Retnq | Code::Retnq_imm16) => {
+                if *ip == entry || states.get(ip).and_then(|f| f.sp) != Some(8) {
+                    return Err("unsupported_return_flow");
+                }
+                if exits.len() == MAX_RETURN_SITES {
+                    return Err("resolver_limit");
+                }
+                exits.push(file_offset.checked_add(ip - entry).ok_or("invalid_pc")?);
+                continue;
+            }
+            FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch => {
+                let target = i.near_branch_target();
+                if i.op0_kind() != OpKind::NearBranch64 {
+                    return Err("unsupported_return_flow");
+                }
+                if !(entry..end).contains(&target) {
+                    return Err("unsupported_tail_call");
+                }
+                if target == entry || !insns.contains_key(&target) {
+                    return Err("unsupported_return_flow");
+                }
+                if i.flow_control() == FlowControl::UnconditionalBranch {
+                    continue;
+                }
+            }
+            FlowControl::IndirectBranch => return Err("unsupported_return_flow"),
+            FlowControl::Next => {}
+            FlowControl::Call | FlowControl::IndirectCall
+                if matches!(i.code(), Code::Call_rel32_64 | Code::Call_rm64) =>
+            {
+                if i.op0_kind() == OpKind::NearBranch64
+                    && (entry + 1..end).contains(&i.near_branch_target())
+                {
+                    return Err("unsupported_return_flow");
+                }
+                // rustc may end a panic path with a call to a diverging
+                // function. Its fall-through lands directly in linker trap padding.
+                if i.next_ip() == end && trap_after_body {
+                    continue;
+                }
+            }
+            _ if matches!(i.mnemonic(), Mnemonic::Ud2 | Mnemonic::Int3) => continue,
+            _ => return Err("unsupported_return_flow"),
+        }
+        if i.next_ip() == end {
+            return Err("unsupported_return_flow");
+        }
+    }
+    if exits.is_empty() {
+        return Err("unsupported_return_flow");
+    }
+    Ok(exits)
+}
 
 impl Artifact<'_> {
+    /// Independently derive return offsets from the approved ELF symbol extent.
+    /// The sandbox worker also cross-checks that extent against its DWARF range.
+    pub(crate) fn return_offsets(&self, entry: u64, dwarf_end: Option<u64>) -> Result<Vec<u64>> {
+        let mut extent = None;
+        let mut budget = 2_000_000;
+        for symbol in self.file.symbols().chain(self.file.dynamic_symbols()) {
+            spend(&mut budget)?;
+            if symbol.kind() == SymbolKind::Text
+                && symbol.is_definition()
+                && symbol.address() == entry
+            {
+                let site = (
+                    symbol.name_bytes().map_err(|_| "malformed_elf")?,
+                    symbol.size(),
+                );
+                if extent.replace(site).is_some_and(|old| old != site) {
+                    return Err("ambiguous_symbol");
+                }
+            }
+        }
+        let (_, size) = extent.ok_or("unsupported_return_flow")?;
+        if size == 0 || size > MAX_RETURN_BODY_BYTES {
+            return Err("resolver_limit");
+        }
+        let end = entry.checked_add(size).ok_or("invalid_pc")?;
+        if dwarf_end.is_some_and(|d| d != end) {
+            return Err("unsupported_return_flow");
+        }
+        let (offset, code) = self.executable_bytes(entry, size)?;
+        let trap_after_body = self
+            .executable_bytes(end, 1)
+            .is_ok_and(|(_, b)| b == [0xcc]);
+        decode_return_offsets(code, entry, offset, trap_after_body)
+    }
+
     fn cfa(&self, pc: u64) -> Result<(u16, i64)> {
         use g::UnwindSection;
         let section = self
@@ -684,25 +790,6 @@ impl Artifact<'_> {
         }
     }
 
-    /// A return probe replaces the saved return address, which an unwinder walking
-    /// through the frame cannot follow. Only accept images that cannot start an unwind.
-    fn may_unwind(&self, budget: &mut usize) -> Result<bool> {
-        if self.file.symbol_table().is_none()
-            || self.file.segments().any(|s| {
-                matches!(s.flags(), SegmentFlags::Elf { p_type, .. } if p_type == object::elf::PT_INTERP)
-            })
-        {
-            return Ok(true);
-        }
-        for symbol in self.file.symbols().chain(self.file.dynamic_symbols()) {
-            spend(budget)?;
-            if UNWIND_ENTRY_POINTS.contains(&symbol.name_bytes().map_err(|_| "malformed_elf")?) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
     pub fn resolve_scalar(
         &self,
         function_name: &str,
@@ -710,9 +797,11 @@ impl Artifact<'_> {
         source_line: Option<u32>,
         evidence: Option<&BuildEvidence>,
     ) -> Result<Resolution> {
-        let location = source_line.map_or(Location::FunctionEntry {}, |line| {
-            Location::SourceLine { line }
-        });
+        let location = match source_line {
+            Some(line) => Location::SourceLine { line },
+            None if variable == "$return" => Location::FunctionReturn {},
+            None => Location::FunctionEntry {},
+        };
         self.resolve(function_name, variable, &location, false, evidence)
     }
 
@@ -724,12 +813,7 @@ impl Artifact<'_> {
         allow_string: bool,
         evidence: Option<&BuildEvidence>,
     ) -> Result<Resolution> {
-        let (canonical, approved_pc) = BuildEvidence::site(
-            evidence,
-            &self.id,
-            function_name,
-            matches!(location, Location::FunctionReturn {}),
-        )?;
+        let (canonical, approved_pc) = BuildEvidence::site(evidence, &self.id, function_name)?;
         let dwarf = g::Dwarf::load(|id: g::SectionId| {
             let data = match self.file.section_by_name(id.name()) {
                 Some(section) => section.data().map_err(|_| "malformed_elf")?,
@@ -761,7 +845,11 @@ impl Artifact<'_> {
         let function = unit.entry(offset).map_err(dwarf_err)?;
         let bodies = ranges(&dwarf, &unit, &function)?;
         let [body] = bodies.as_slice() else {
-            return Err("unsupported_location");
+            return Err(if matches!(location, Location::FunctionReturn {}) {
+                "unsupported_return_flow"
+            } else {
+                "unsupported_location"
+            });
         };
         if body.start != approved_pc || !function_named(&dwarf, &unit, &function, canonical)? {
             return Err("ambiguous_symbol");
@@ -820,11 +908,10 @@ impl Artifact<'_> {
             if variable != "$return" {
                 return Err("unavailable");
             }
-            if self.may_unwind(&mut budget)? {
-                return Err("unsupported_unwind");
-            }
+            let return_offsets = self.return_offsets(body.start, Some(body.end))?;
             let (type_name, byte_width, value_type) = scalar_type(&dwarf, &unit, &function, false)?;
             return Ok(Resolution {
+                return_offsets,
                 pc: body.start,
                 file_offset: self.instruction_offset(body.start)?,
                 type_name,
@@ -1033,6 +1120,7 @@ impl Artifact<'_> {
                 return Ok(None);
             }
             Ok(Some(Resolution {
+                return_offsets: Vec::new(),
                 pc,
                 file_offset: self.instruction_offset(pc)?,
                 type_name,
@@ -1171,5 +1259,65 @@ mod tests {
             boolean_bit(expression(&[0x75, 0, 0x32, 0x1a, 0x9f]), ENC).unwrap(),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod return_flow_tests {
+    use super::*;
+
+    #[test]
+    fn resolves_each_normal_exit_and_skips_diverging_call() {
+        // test eax,eax; jz second; ret; nop; ret
+        assert_eq!(
+            decode_return_offsets(&[0x85, 0xc0, 0x74, 1, 0xc3, 0x90, 0xc3], 100, 20, false),
+            Ok(vec![24, 26])
+        );
+        let panic_path = [0x74, 1, 0xc3, 0xff, 0xd0];
+        assert_eq!(
+            decode_return_offsets(&panic_path, 100, 20, true),
+            Ok(vec![22])
+        );
+        assert_eq!(
+            decode_return_offsets(&panic_path, 100, 20, false),
+            Err("unsupported_return_flow")
+        );
+    }
+
+    #[test]
+    fn rejects_branches_that_would_restart_the_entry_timer() {
+        for code in [
+            &[0x85, 0xc0, 0x74, 1, 0xc3, 0xeb, 0xf9][..], // test; jz; ret; jmp entry
+            &[0x85, 0xc0, 0x74, 0xfc, 0xc3],              // test; jz entry; ret
+        ] {
+            assert_eq!(
+                decode_return_offsets(code, 100, 20, false),
+                Err("unsupported_return_flow")
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_external_indirect_and_unprovable_exits() {
+        for code in [&[0x90, 0xeb, 10][..], &[0x74, 10, 0xc3]] {
+            assert_eq!(
+                decode_return_offsets(code, 100, 20, false),
+                Err("unsupported_tail_call")
+            );
+        }
+        for code in [
+            &[0xff, 0xe0][..],
+            &[0x50, 0xc3],
+            &[0x90, 0xcb],
+            // An exception landing pad can fall through without an ordinary CFG edge.
+            &[0x90, 0xc3, 0x90],
+            &[0xc3],
+            &[0x74, 1, 0x48, 0x89, 0xe5, 0xc3],
+        ] {
+            assert_eq!(
+                decode_return_offsets(code, 100, 20, false),
+                Err("unsupported_return_flow")
+            );
+        }
     }
 }

@@ -8,6 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+const CONFIRM: u8 = 2;
 const STALL: Duration = Duration::from_secs(3);
 const HEARTBEAT: Duration = Duration::from_millis(250);
 
@@ -64,16 +65,44 @@ pub fn start() -> Result<()> {
     sender
         .set_nonblocking(true)
         .map_err(|_| "watchdog_unavailable")?;
+    let mut requests = sender
+        .try_clone()
+        .and_then(tokio::net::UnixStream::from_std)
+        .map_err(|_| "watchdog_unavailable")?;
     tokio::spawn(async move {
         loop {
-            tokio::time::sleep(HEARTBEAT).await;
-            if child.try_wait().ok() != Some(None) || sender.write_all(&[1]).is_err() {
+            if heartbeat(&mut requests, &mut sender, tokio::time::sleep(HEARTBEAT))
+                .await
+                .is_err()
+                || child.try_wait().ok() != Some(None)
+            {
                 eprintln!("agent_failed: watchdog lost");
                 std::process::abort();
             }
         }
     });
     Ok(())
+}
+
+// The I/O path runs on the same runtime as the agent. A delayed timer can
+// still answer a confirmation, while a stopped or wedged runtime cannot.
+async fn heartbeat(
+    requests: &mut tokio::net::UnixStream,
+    sender: &mut UnixStream,
+    timer: impl Future<Output = ()>,
+) -> std::io::Result<()> {
+    use tokio::io::AsyncReadExt;
+    let mut byte = [0];
+    tokio::select! {
+        _ = timer => {}
+        received = requests.read_exact(&mut byte) => {
+            received?;
+            if byte != [CONFIRM] {
+                return Err(std::io::ErrorKind::InvalidData.into());
+            }
+        }
+    }
+    sender.write_all(&[1])
 }
 
 pub(crate) fn monitor() -> Result<()> {
@@ -87,7 +116,7 @@ pub(crate) fn monitor() -> Result<()> {
         return Err("watchdog_unavailable");
     }
     let parent_fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
-    let mut channel = UnixStream::from(
+    let channel = UnixStream::from(
         std::io::stdin()
             .as_fd()
             .try_clone_to_owned()
@@ -110,24 +139,49 @@ pub(crate) fn monitor() -> Result<()> {
     {
         return Err("watchdog_unavailable");
     }
+    let Some(reason) = wait_for_stall(channel)? else {
+        return Ok(());
+    };
+    // A broken monitor channel must also fail closed if the parent is stuck.
+    // pidfd remains bound to the original task through PID reuse.
+    if unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            parent_fd.as_raw_fd(),
+            libc::SIGKILL,
+            std::ptr::null::<libc::siginfo_t>(),
+            0,
+        )
+    } != 0
+    {
+        return Err("watchdog_signal_failed");
+    }
+    eprintln!("agent_failed: {reason}");
+    Ok(())
+}
+
+fn wait_for_stall(mut channel: UnixStream) -> Result<Option<&'static str>> {
     let interval = HEARTBEAT * 2;
     channel
         .set_read_timeout(Some(interval))
+        .and_then(|()| channel.set_write_timeout(Some(interval)))
         .map_err(|_| "watchdog_unavailable")?;
     channel
         .write_all(&[1])
         .map_err(|_| "watchdog_unavailable")?;
     let mut observation = Observation::new(interval);
     let mut last_heartbeat = Instant::now();
+    let mut confirming = false;
     loop {
         let mut buffer = [0; 64];
         let read = channel.read(&mut buffer);
         let now = Instant::now();
         observation.tick(now);
         let reason = match read {
-            Ok(0) => return Ok(()),
+            Ok(0) => return Ok(None),
             Ok(_) => {
                 last_heartbeat = now;
+                confirming = false;
                 continue;
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -140,26 +194,21 @@ pub(crate) fn monitor() -> Result<()> {
                 if !observation.stalled(last_heartbeat) {
                     continue;
                 }
-                "watchdog killed a stalled agent"
+                if !confirming {
+                    // Send one challenge for this uninterrupted stall window.
+                    // Wait one more read interval for a pulse driven by socket readiness.
+                    if channel.write_all(&[CONFIRM]).is_ok() {
+                        confirming = true;
+                        continue;
+                    }
+                    "watchdog killed agent after heartbeat channel failure"
+                } else {
+                    "watchdog killed a stalled agent after unanswered confirmation"
+                }
             }
             Err(_) => "watchdog killed agent after heartbeat channel failure",
         };
-        // A broken monitor channel must also fail closed if the parent is stuck.
-        // pidfd remains bound to the original task through PID reuse.
-        if unsafe {
-            libc::syscall(
-                libc::SYS_pidfd_send_signal,
-                parent_fd.as_raw_fd(),
-                libc::SIGKILL,
-                std::ptr::null::<libc::siginfo_t>(),
-                0,
-            )
-        } != 0
-        {
-            return Err("watchdog_signal_failed");
-        }
-        eprintln!("agent_failed: {reason}");
-        return Ok(());
+        return Ok(Some(reason));
     }
 }
 use std::os::fd::AsFd;
@@ -167,6 +216,32 @@ use std::os::fd::AsFd;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn responsive_runtime_answers_confirmation_without_a_timer_tick() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+            .unwrap();
+        let (mut agent, observer) = UnixStream::pair().unwrap();
+        agent.set_nonblocking(true).unwrap();
+        runtime.block_on(async {
+            use tokio::io::AsyncReadExt;
+            let mut requests =
+                tokio::net::UnixStream::from_std(agent.try_clone().unwrap()).unwrap();
+            let monitor = std::thread::spawn(move || wait_for_stall(observer).unwrap());
+            let mut ready = [0];
+            requests.read_exact(&mut ready).await.unwrap();
+            assert_eq!(ready, [1]);
+            // No periodic pulse. Let the real monitor time out and challenge this runtime.
+            heartbeat(&mut requests, &mut agent, std::future::pending())
+                .await
+                .unwrap();
+            drop(requests);
+            drop(agent);
+            assert_eq!(monitor.join().unwrap(), None);
+        });
+    }
 
     #[test]
     fn suspended_observer_requires_a_fresh_stall_window() {
