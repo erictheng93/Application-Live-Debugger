@@ -37,8 +37,7 @@ tests/session-e2e.sh
       "artifact": {"build_id": "<build-id>", "sha256": "<sha256>"},
       "build_evidence": {
         "sha256": "<sha256>",
-        "distinct_functions": {"ald_fixture::calculate_total": 104416},
-        "non_unwinding_functions": []
+        "distinct_functions": {"ald_fixture::calculate_total": 104416}
       }
     },
     "fields": [{
@@ -51,9 +50,8 @@ tests/session-e2e.sh
 
 建置端須提供核准函式的完整名稱與連結時入口 PC。上例的 104416 僅適用於產生該位址的 fixture。由可信任建置流程確認涉及的編譯單元停用函式合併、連結器停用 ICF，並為最終 ELF 的 SHA-256 產生 `build_evidence`。管理員從該流程取得並核准紀錄。缺少證據、同址有多個函式符號或無法核對唯一名稱時，擷取回覆 `ambiguous_symbol`。離線 `ald-artifact ELF FUNCTION VARIABLE` 從 `ELF.ald-build.json` 讀取同格式的建置紀錄。
 
-返回探針只允許列在 `non_unwinding_functions` 的完整函式名稱。核准前須確認此函式及其呼叫鏈無法經 Rust panic、外部例外或其他非局部跳轉離開該 frame。可能展開的函式回覆 `unsupported_unwind`，仍可使用獲准的入口或原始碼行探針。測試用建置腳本對純 Rust 的 `calculate_total` 使用 `panic=abort` 並記錄其名稱，對可捕捉 panic 的 fixture 保留空清單。[建置範例](tests/acceptance/build-fixture.sh)
 
-返回值與耗時擷取（FR-107）只支援不展開的映像：以 `panic=abort` 建置，且 ELF 不含展開入口符號。預設 panic=unwind 的 Rust 建置即使列入 `non_unwinding_functions` 也回覆 `unsupported_unwind`。在 Linux 6.6.142 實測中，panic 的展開若穿過掛有 uretprobe 的 frame，unwinder 無法辨識 trampoline 返回位址，目標程序以 SIGABRT 結束（`failed to initiate panic, error 5`），LLVM libunwind 與 libgcc_s 皆然。[驗收紀錄](docs/phase-1-acceptance.md#返回探針與展開)
+同步回傳值與耗時（FR-107）使用入口與返回指令的一般 uprobe。正常返回以同一執行緒、同一呼叫框架的入口時間配對 RAX；panic 展開略過該框架的返回點。可驗證的 panic=unwind 函式也可擷取。分支跳回入口時回覆 `unsupported_return_flow`。尾呼叫或無法證明完整返回路徑時會在掛載前拒絕。
 
 ## 取得快照
 
@@ -67,7 +65,7 @@ ald status SESSION_ID
 ald cancel SESSION_ID
 ```
 
-MCP 用戶端透過 stdio 啟動 `ald-mcp`，可呼叫 `inspect_variable`、`session_status`、`cancel_session`。CLI 與 MCP 預設連線至 `/run/ald/agent.sock`，測試可設 `ALD_SOCKET`。同一 UID 可取得自己的 session。到期、額度耗盡或取消都會觸發卸載。結果包含 application、函式、型別、位置、狀態、時間及 drop 計數。`captured` 只計算狀態為 captured 的事件，`not_captured` 依 `read_failed`、`redacted`、`truncated`、`unmatched_return` 分別計數。`no_hits` 表示期限內未取得事件。每個 session 的 `max_events` 最多 100（§7.1）。同一程序最多同時掛載 5 個探針，返回探針佔兩個探針額度，超出時回覆 `quota_exceeded`。錯誤碼及 session 狀態的完整清單定義於 `src/protocol.rs` 的 `ERROR_CODES` 與 `SESSION_STATES`；其他內部原因只寫入稽核紀錄，對外回覆 `agent_failed`。Socket 回覆格式為 `{"version":1,"response":{...}}`，任一端收到其他版本即回覆 `version_mismatch`。MCP 工具的 agent 錯誤以 `isError: true` 的結構化結果 `{"status":"error","error":CODE}` 回傳。
+MCP 用戶端透過 stdio 啟動 `ald-mcp`，可呼叫 `inspect_variable`、`session_status`、`cancel_session`。CLI 與 MCP 預設連線至 `/run/ald/agent.sock`，測試可設 `ALD_SOCKET`。同一 UID 可取得自己的 session。到期、額度耗盡或取消都會觸發卸載。結果包含 application、函式、型別、位置、狀態、時間及 drop 計數。`captured` 只計算狀態為 captured 的事件，`not_captured` 依 `read_failed`、`redacted`、`truncated`、`unmatched_return` 分別計數。`no_hits` 表示期限內未取得事件。每個 session 的 `max_events` 最多 100（§7.1）。同一程序共有 5 個探針配額，入口或行擷取各佔 1 個，返回擷取固定佔 2 個，超出時回覆 `quota_exceeded`。錯誤碼及 session 狀態的完整清單定義於 `src/protocol.rs` 的 `ERROR_CODES` 與 `SESSION_STATES`；其他內部原因只寫入稽核紀錄，對外回覆 `agent_failed`。Socket 回覆格式為 `{"version":1,"response":{...}}`，任一端收到其他版本即回覆 `version_mismatch`。MCP 工具的 agent 錯誤以 `isError: true` 的結構化結果 `{"status":"error","error":CODE}` 回傳。
 
 `approval_ref`（選填，英數與 `-_.:$`，最多 128 字元）是管理員核准紀錄的編號，會寫入每筆稽核紀錄。政策載入時，函式或變數名稱含敏感字詞即拒絕整份政策，例如 password、passwd、secret、token、credential、cookie、apikey、authorization，或完整單字 pin、cvv、ssn、card、auth、session、key、private、otp、jwt（以 `_`、`::`、數字及大小寫切分單字）。被拒絕的欄位會以 `sensitive_field: 函式.變數` 印在 stderr；Phase 1 沒有例外機制。
 

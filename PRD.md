@@ -52,7 +52,7 @@
 
 | 階段 | 必須交付（P0） | 不在本階段 |
 |---|---|---|
-| 1 · Core Runtime Engine | 單一 Linux 主機及 ELF；Uprobe/Uretprobe、DWARF 基礎、單一 source-line、Capture Plan、CLI、inspect_variable MCP、雙層 TTL、隱私與 Release 測試。 | 完整 Web UI、任意 DWARF 指令、複雜 Rust 容器、Async HTTP/SQL、bpftrace。 |
+| 1 · Core Runtime Engine | 單一 Linux 主機及 ELF；入口及返回指令 Uprobe、DWARF 基礎、單一 source-line、Capture Plan、CLI、inspect_variable MCP、雙層 TTL、隱私與 Release 測試。 | 完整 Web UI、任意 DWARF 指令、複雜 Rust 容器、Async HTTP/SQL、bpftrace。 |
 | 2 · Application Debugging Engine | 多層 Struct/受限指標鏈、Rust 型別擴充、內建 Aya 探針、Axum/Tokio/SQLx/PostgreSQL、Request Correlation、REST/SSE 與 Web Dashboard。 | 通用框架自動辨識、任意指標展開、完整多租戶及任意腳本。 |
 | 3 · Extensible Diagnostics Platform | Optional bpftrace plugin、受限 DSL/AST、獨立執行器、人工審批、跨主機管理及進階治理。 | 不受限制的 AI shell、任意 eBPF 載入或通用記憶體讀取。 |
 
@@ -68,7 +68,7 @@ P0 = 階段發布必要；P1 = 有價值但須通過技術驗證，可延至後�
 
 - CLI / MCP / Web Dashboard → 共用診斷 API → Policy Engine / Session Manager。
 - Binary Resolver → DWARF Resolver → 型別與位置 IR → Capture Plan Validator → Agent。
-- Agent → Aya 預編譯 eBPF → Uprobe / Uretprobe → BPF Maps / Ring Buffer。
+- Agent → Aya 預編譯 eBPF → 入口及返回指令 Uprobe → BPF Maps / Ring Buffer。
 - Ring Buffer → 本機 Privacy Engine → Sanitized Events → CLI / MCP / SSE / 儲存（第二階段）。
 
 對外服務與高權限 Agent 分程序；控制面不得任意指定地址或載入程式。第一階段以本機受控 IPC / Unix socket 為基線，後續跨主機以 mTLS 與短期授權計畫通訊。Agent 獨立重驗政策、目標身分及計畫，不能信任前端或 MCP 已驗證的假設。
@@ -80,7 +80,7 @@ P0 = 階段發布必要；P1 = 有價值但須通過技術驗證，可延至後�
 | core / protocol | Domain Model、Error、API/Event 版本契約（Serde）。 |
 | binary-resolver / dwarf-resolver | ELF、Build ID、symbol、line table、DIE、location list、CFI；object、gimli、rustc-demangle。 |
 | capture-plan / ebpf-common | 自建有限 IR、驗證器；固定大小版本化 no_std wire layout，明確端序與上限。 |
-| probe-engine / ebpf-programs | Aya、aya-ebpf；預編譯 Uprobe/Uretprobe、maps、ring buffer、統計及卸載。 |
+| probe-engine / ebpf-programs | Aya、aya-ebpf；預編譯 入口及返回指令 Uprobe、maps、ring buffer、統計及卸載。 |
 | agent / session-manager | 目標生命週期、TTL、併發、Watchdog、清理與 IPC；Tokio。 |
 | policy-engine / privacy-engine | 欄位及目標授權、限額、脫敏、稽核；regex 僅輔助。 |
 | event-pipeline / cli / mcp-server | 事件驗證、脫敏後分發、CLI、rmcp；不得繞過政策。 |
@@ -101,7 +101,7 @@ P0 = 階段發布必要；P1 = 有價值但須通過技術驗證，可延至後�
 | ID | 功能需求 | 驗收標準 |
 |---|---|---|
 | FR-101 | 目標註冊及身分驗證 | 已授權 ELF 可註冊；比對 Build ID、artifact digest、架構及程序身分（PID + start time 等）。錯誤 Build、PID 重用、exec/restart 時拒絕或停止；不跨程序擷取。 |
-| FR-102 | Aya 掛載及卸載 | 單一 ELF 可動態附加函式入口及 Uretprobe；目標程序不重啟、不全程序暫停。連續 100 次 start/stop 無殘留 link、map、FD 或 session（依設計保留的共用資源除外）。 |
+| FR-102 | Aya 掛載及卸載 | 單一 ELF 可動態附加一般 Uprobe 於函式入口及經驗證的 ret 指令；目標程序不重啟、不全程序暫停。連續 100 次 start/stop 無殘留 link、map、FD 或 session（依設計保留的共用資源除外）。 |
 | FR-103 | 基礎 DWARF 解析 | 解析函式 DIE、參數/區域變數、scope、PC range、location list、型別及位寬；歧義回傳候選或拒絕，不任意選取。PIE/ASLR 下正確換算 ELF file offset。 |
 | FR-104 | 受限位置 IR | P0 支援 reg/breg、常數、stack_value、有限 fbreg/CFA（可解析的 CFI 規則）、plus_uconst；辨別「值」與「位置」。未支援 expression/piece/entry_value 明確回報，不退化為猜測。 |
 | FR-105 | 單一 source-line Uprobe | 在 fixture 至少一個具有有效 location 的函式內部指令位置捕捉 local variable；驗證行號、作用域、指令邊界與 PC；沒有有效位置回報 unavailable。 |
@@ -205,7 +205,7 @@ bpftrace 的安全模式及 BPF Verifier 並非完整沙盒。若無法可靠限
 | Event Budget | 每 session 最多 100 筆、每秒 100 筆；競爭下仍不可超過硬上限。 |
 | Sample / Snapshot | 預設 1%（fixture 可明確設 100%）；高頻函式可由管理員設定低於 1% 的取樣率（最小刻度 0.01%），調低取樣不需額外核准；每 snapshot ≤ 1 KiB；Ring Buffer 容量另設固定上限。 |
 | 字串 / 指標 | 256 bytes；Phase 1 最多單層核准讀取，Phase 2 最深 3 層、最多 16 個 plan operation、集合最多 16 元素。 |
-| 併發 / 保留 | 每程序最多 5 個動態 probe；Phase 1 snapshot 僅 session 記憶體；Phase 2 提案：snapshot 24 小時、稽核 90 天，可依組織政策縮短或調整。 |
+| 併發 / 保留 | 每程序動態 probe 配額上限為 5，入口或行擷取計 1，返回擷取計 2；Phase 1 snapshot 僅 session 記憶體；Phase 2 提案：snapshot 24 小時、稽核 90 天，可依組織政策縮短或調整。 |
 
 上述限制是待驗證的產品初始值，調高需明確權限和重新測試。Sampling 不能消除 Uprobe 觸發成本；需以實際 hit rate、CPU 與 latency 控制風險。
 
@@ -217,7 +217,7 @@ bpftrace 的安全模式及 BPF Verifier 並非完整沙盒。若無法可靠限
 |---|---|---|
 | NFR-01 | 擷取正確性 | 支援矩陣至少 100 筆已知輸入/回傳/局部變數案例；所有宣告成功的值 100% 正確；無法取得一律有狀態；必要 P0 fixture 覆蓋全部通過。 |
 | NFR-02 | 探針清理 | TTL 後不得開始新讀取（容許到期前已開始事件標記）；正常情況 ≤ 1 秒卸載，故障測試 ≤ 5 秒回收（host 存活前提），驗證 link/FD/map。 |
-| NFR-03 | 效能 | 受支援 benchmark、1 個 probe、1,000 hits/s、單一不中斷 session（TTL 30 秒）；TTL 自掛載起算，量測視窗取其中 29 秒；取樣率 0.25%（預期約 72 筆事件，使隨機波動下耗盡 §7.1 的 100 筆上限的機率低於 0.1%），不得以多個 session 接續或調高事件上限達成；相對無 probe 基線，CPU 使用量相對增加 ≤ 5%、P95 latency 增幅 ≤ 5%、P99 ≤ 10%，無非預期錯誤。 |
+| NFR-03 | 效能 | 同步 fixture 每次請求在探測函式外做固定 50,000 次整數雜湊（待無探針校準，目標約 100 µs CPU／請求），1 個 probe、1,000 hits/s、單一不中斷 session（TTL 30 秒）；TTL 自掛載起算，量測視窗取其中 29 秒；取樣率 0.25%（預期約 72 筆事件，使隨機波動下耗盡 §7.1 的 100 筆上限的機率低於 0.1%），不得以多個 session 接續或調高事件上限達成；相對無 probe 基線，CPU 使用量相對增加 ≤ 5%、P95 latency 增幅 ≤ 5%、P99 ≤ 10%，每次命中額外 CPU < 5 µs（提議值，實測後定案），無非預期錯誤。 |
 | NFR-04 | 資源可控 | 壓測至 10,000 hits/s 或環境安全上限，記錄 CPU、P95/P99、RSS、ring drops；超預算可停止並恢復基線。Ring 滿時不阻塞服務；drop count 可觀測。 |
 | NFR-05 | 可維護性 | cargo fmt、clippy（專案訂定 warnings 政策）、單元/整合/安全測試全部通過；公開 API 與 wire schema 有版本、錯誤碼與相容性測試。 |
 | NFR-06 | 可重現性 | CI 固定 Rust toolchain 與依賴；Linux privileged fixture 在隔離 VM/runner 執行；記錄 kernel、CPU、rustc、flags、artifact digest、BPF 版本、測試輸出。 |
@@ -260,6 +260,8 @@ Session：requested → validated → active → stopping → completed / failed
 | 高頻 Uprobe trap / return 配對 | 預算、硬上限、基準測試、kill switch；支援有限 return 模式。 |
 | 高權限 Agent / parser | 權限分離、隔離、fuzz、核准及外部安全審查。 |
 | bpftrace 沙盒不可充分證明 | Optional、預設關閉；未通過審查則限定測試環境。 |
+| NFR-03 參考工作負載與環境（已決議） | 先在 GitHub-hosted Linux 直接測量輕量 fixture 的 count-only 成本。再以無探針基線校準固定運算次數，量測前鎖定並記錄。五組均報相對增幅、基線 CPU 與每次命中的額外 CPU。正式驗收使用專屬 vCPU 或實體 x86-64 Linux 6.6，直接執行。共用 runner、其他核心及巢狀虛擬化僅供參考。 |
+| FR-107 同步回傳與展開（已決議） | x86-64 使用一般 uprobe 掛在入口及所有可證明的近端 ret。返回位址不被替換，panic 穿越 frame 時不產生正常返回事件。以執行緒和該次呼叫的堆疊位置配對 RAX 與耗時，有限 LRU 表回收未返回紀錄。對尾呼叫、無法確認的冷區段出口或非標準返回回覆明確錯誤。分支跳回入口時回覆 `unsupported_return_flow`，避免覆寫本次呼叫的起始時間。每個程序共五個配額，入口或行探針各計一個，回傳擷取固定計兩個（一次進入、一次正常返回）。每個函式最多支援 64 個返回點。 |
 | NFR-03 與 §7.1 事件上限衝突（已決議） | 原訂 1% 取樣於 1,000 hits/s 下 30 秒約產生 300 筆事件，超過單一 session 100 筆上限，session 約 10 秒即停止。決議：維持 100 筆上限，改以 0.25% 取樣率在單一 30 秒 session 內完成 29 秒量測（0.3% 時每組約 9% 機率因隨機波動耗盡額度）；每次命中的 trap 成本與取樣率無關，量測仍反映掛載開銷。 |
 | 敏感名稱一律拒絕（已決議） | 整數與布林值沒有內容可供檢查，名稱是唯一的敏感訊號；函式名稱也納入，因為 `verify_pin(value)` 這類參數名稱本身不含敏感字。決議：Phase 1 維持無例外拒絕，命中時整份政策載入失敗並於 stderr 指出該欄位；`cache_key`、`session_id`、`create_session` 等常見名稱因此無法核准，列為已知限制。需獨立核准的例外機制併入 FR-304（Phase 3），不在 Phase 1 以單一管理員旗標實作。 |
 | addr2line 未採用（已決議） | Resolver 需要逐列檢查 is_stmt、指令邊界與不連續 PC 範圍，直接使用 gimli 行號程式；addr2line 的查詢介面不提供這些資訊，故自必要函式庫移除。 |
