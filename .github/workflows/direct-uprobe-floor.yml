@@ -1,7 +1,6 @@
 name: Direct count-only uprobe experiment
 on:
-  push:
-    branches: [experiment/direct-uprobe-floor]
+  workflow_dispatch:
 
 permissions:
   contents: read
