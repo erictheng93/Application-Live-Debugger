@@ -13,9 +13,9 @@
 | SEC-06 停用 | 受保護的 `capture.disabled` 會拒絕新掛載並卸載既有探針。目標 CPU 連續兩個觀察區間超過政策上限，會停止該 PID 的擷取。CPU 指標涵蓋整個目標程序，服務延遲告警可由外部監控觸發停用。 |
 | NFR-04 壓測 | 原先的三秒測試只涵蓋短暫負載，較低層的核心測試已有獨立的 ring 滿載案例。新增持續送流、額度內更新 session、消費端背壓、恢復與物件回收測試，逐筆核對 fixture 回應。 |
 
-修補版 release agent 的 SHA-256 前綴為 `7c64b4dc`。O0–O3 的 1,300 筆成功擷取均與 fixture 真值一致且零遺失。固定案例加上本次產生的變異共 87 筆，解析 worker 全部在時限內結束，32 筆回覆明確拒絕。[掛載與函式矩陣](../tests/acceptance/evidence/gaps-matrix.serial.log.gz)、[解析器](../tests/acceptance/evidence/gaps-parser.serial.log.gz)、[產生式測試與 seed](../tests/acceptance/evidence/gaps-generated.log.gz)
+修補版 release agent 的 SHA-256 前綴為 `7c64b4dc`。O0–O3 的 1,300 筆成功擷取（O0 僅返回值 100 筆，O1–O3 各 400 筆）均與 fixture 真值一致且零遺失。固定案例加上本次產生的變異共 87 筆，解析 worker 全部在時限內結束，32 筆回覆明確拒絕。三個 seed 均已印出（解析變異、產生式 ELF/DWARF、validator），可用 `--seed`、`ALD_PARSER_SEED`、`ALD_VALIDATOR_SEED` 重播。[掛載與函式矩陣](../tests/acceptance/evidence/gaps-matrix.serial.log.gz)、[解析器](../tests/acceptance/evidence/gaps-parser.serial.log.gz)、[產生式測試與 seed](../tests/acceptance/evidence/gaps-generated.log.gz)
 
-拒絕查詢檔案輪替後，既有操作紀錄逐位元組相同；操作封存空間受限時，已掛載的 session 仍可取消。管理員停用與持續 CPU 超限都卸載了兩個沒有命中的 session。100 次掛載與卸載後 FD、link 和 map 均回到基線。[端到端驗證](../tests/acceptance/evidence/gaps-session.serial.log.gz)、[稽核與取消](../tests/acceptance/evidence/gaps-control.serial.log.gz)、[緊急停用與 CPU 測試](../tests/acceptance/evidence/gaps-protection.serial.log.gz)
+拒絕查詢檔案輪替後，既有操作紀錄逐位元組相同；操作封存空間受限時，已掛載的 session 仍可取消。管理員停用與持續 CPU 超限的斷言位於 `tests/protection/live_protection.py`；紀錄只印出通過摘要，未逐項列出卸載與拒絕掛載結果。100 次掛載與卸載後 FD、link 和 map 均回到基線。[端到端驗證](../tests/acceptance/evidence/gaps-session.serial.log.gz)、[稽核與取消](../tests/acceptance/evidence/gaps-control.serial.log.gz)、[緊急停用與 CPU 測試](../tests/acceptance/evidence/gaps-protection.serial.log.gz)
 
 NFR-04 在同一個 x86-64 Linux 6.6.142 客體以每秒 10,000 次為目標送流，包含以下三個階段。CPU 為 fixture、agent 與 watchdog 的總使用率，RSS 是兩個程序群組各自的取樣峰值。延遲從一批 20 筆提交到個別回應完成計算。
 
@@ -26,6 +26,17 @@ NFR-04 在同一個 x86-64 Linux 6.6.142 客體以每秒 10,000 次為目標送�
 | 卸載後 | 30.00 | 9,999.9 | 20.03% | 1.55／2.59 | 0.25／15.10 |
 
 擷取階段持續送流 94.48 秒，累計 30.19 秒經確認仍掛載。這些掛載區間的回應率保守下界為 7,074 次／秒。正常消費時零遺失；獨立背壓案例擷取 55 筆、遺失 45 筆，目標同期完成 2,440 筆正確回應，agent 回報 `ring_pressure`，卸載後核心物件回到基線。此為多 session 壓測，NFR-03 的單一 session 發布門檻仍待通過。[持續負載與背壓紀錄](../tests/acceptance/evidence/gaps-stress.serial.log.gz)
+
+## 證據一致性限制
+
+- `benchmark`、`floor`、`matrix`、`results.json` 與 `link-inspection` 來自舊版 agent（`0319fe7b`）；`gaps-*` 來自 `7c64b4dc`。兩批證據不是同一組二進位。`control`、`e2e`、`identity`、`locations`、`parser`、`probes` 的紀錄不含任何摘要或 rustc 版本，無法綁定到特定建置。
+- 除 `gaps-matrix` 外，其餘紀錄沒有 rustc 版本。新的 `ALD_ENV` 行（核心、CPU、QEMU、加速器、工具鏈、旗標、各檔 SHA-256）只會出現在重新執行之後的紀錄；既有 `results.json` 未重新產生，且 `report.py` 會拒絕沒有 `ALD_ENV` 的舊紀錄。
+- 所有紀錄的加速器均為 tcg（QEMU 軟體模擬），沒有原生 x86-64 或 KVM 數據。
+- 在不同工作目錄重新建置會得到不同的 agent 雜湊，不能用雜湊前綴跨工作目錄比對。
+
+## PIE、ASLR 與 ABI 範圍
+
+fixture 一律以 PIE 建置。矩陣現在斷言每個 fixture 為 `ET_DYN`、客體 `randomize_va_space` 不為 0，三次載入的基底位址互異，且同一檔案偏移在每個程序中皆指向相同的程式碼位元組並擷取到正確值（`PIE_STATIC`、`ASLR_CHECK`）。fixture 皆為 Rust。`fixture_quantity` 是 `extern "C"` 函式，驗證 C 呼叫慣例，但不是 C 編譯器產生的 DWARF。PRD §2.2 要求的 C 編譯 fixture 尚未建立，runner 客體沒有 C 編譯器。
 
 ## 功能與隔離
 
@@ -42,7 +53,7 @@ NFR-04 在同一個 x86-64 Linux 6.6.142 客體以每秒 10,000 次為目標送�
 
 此次端到端測試中，30 秒 TTL 後的呼叫未產生事件，30.477 秒時已確認卸載。100 次掛載與卸載後的 FD、link、map 數量回到基準。SIGKILL 回收耗時 0.1244 秒。以 SIGSTOP 模擬 agent 卡住時，獨立 watchdog 在 3.4909 秒內回收。詳見[端到端紀錄](../tests/acceptance/evidence/e2e.serial.log.gz)。
 
-兩份 CycloneDX SBOM 分別列出 105 個 runtime 元件與 27 個 eBPF 元件。本次 RustSec 掃描回報 0 個已知漏洞，另有一項 `chrono` 停止維護的通知。授權與來源掃描均無錯誤。詳細報告可用供應鏈腳本在 `target/release-evidence/supply-chain/` 產生。
+先前一次本機執行列出 105 個 runtime 與 27 個 eBPF SBOM 元件，RustSec 0 個已知漏洞，另有 `chrono` 停止維護通知（RUSTSEC-2026-0543），授權與來源掃描無錯誤；原始輸出只存在於被忽略的 `target/`，未納入證據。`deny.toml` 現加入 advisories 與 bans，並以附理由的 ignore 記錄該通知（提議的例外，核准者尚待維護者確認，並非已核准）。`scripts/release/supply-chain.sh` 會寫出 `tests/acceptance/evidence/supply-chain-summary.json`；cargo-deny 與 cargo-cyclonedx 未安裝於本機，尚未執行，該檔須由 CI 或維護者產生後提交。
 
 ## 相容性
 
@@ -52,7 +63,7 @@ NFR-04 在同一個 x86-64 Linux 6.6.142 客體以每秒 10,000 次為目標送�
 
 NFR-03 的 CPU、P95、P99 相對增幅上限依序為 5%、5%、10%。檢查五次配對測量、實際達成的流量與探針活躍區間。NFR-04 另記錄壓測、RSS、丟失事件與卸載後恢復。腳本會在效能驗收失敗時回傳非零狀態。完整數據的重跑方式見[效能驗收說明](../tests/acceptance/README.md)。
 
-同一份 Release agent（SHA-256 前綴 `0319fe7b`）及預編譯探針（`7c31e50d`）在本機的五組配對結果如下。CPU 欄為相對增幅，CPU 計數涵蓋 fixture、agent 與 watchdog。
+此區為舊版 agent 的測量，且 CI 從未執行。同一份 Release agent（SHA-256 前綴 `0319fe7b`）及預編譯探針（`7c31e50d`）在本機的五組配對結果如下。CPU 欄為相對增幅，CPU 計數涵蓋 fixture、agent 與 watchdog。
 
 | 指標 | 五組中位數 | 最差一組 | PRD 上限 |
 | --- | ---: | ---: | ---: |
@@ -60,8 +71,12 @@ NFR-03 的 CPU、P95、P99 相對增幅上限依序為 5%、5%、10%。檢查五
 | P95 延遲 | +16.51% | +26.44% | +5% |
 | P99 延遲 | +62.66% | +76.18% | +10% |
 
-每秒 1,000 hits、取樣率 1% 的 30 秒負載，期望產生約 300 個取樣事件。單一 session 的硬上限為 100 個事件。配對基準將多次有界 session 的活躍區間及間隔分別記錄。單一 session 的實測須另列停止時間與原因。本次實測在 10.199 秒用完 100 個事件配額，drop 為 0。工作負載持續至 30 秒，額度用完後仍執行 19,820 次呼叫。效能門檻仍阻擋 Phase 1 發布。
+NFR-03 要求每秒 1,000 hits、取樣率 1% 的 30 秒負載（約 300 個取樣事件），但 §7.1 限制單一 session 為 100 個事件，兩者互相衝突，屬待決的規格問題，本專案未更動產品限制。舊測量用六個 5 秒視窗配對，視窗之間約 3.2 秒未插樁，且不含 attach/cancel 的 CPU；舊紀錄每個視窗只送出 4,996–4,999 筆（迴圈在視窗邊界提前中止），使「流量充足」旗標為偽陰性，暖機僅 2 秒。配對基準將多次有界 session 的活躍區間及間隔分別記錄。單一 session 的實測須另列停止時間與原因。本次實測在 10.199 秒用完 100 個事件配額，drop 為 0。工作負載持續至 30 秒，額度用完後仍執行 19,820 次呼叫。效能門檻仍阻擋 Phase 1 發布。
 
-在相同 fixture 上，僅啟用核心 uprobe 計數的對照實驗得到 CPU 增幅中位數 72.86%，14,995 次呼叫與核心計數相符。發布版已確認使用 PID 限定的 `uprobe_multi`。這些數據描述本機模擬環境。以每秒 10,000 次為壓測目標，實測無探針約 9,999 次、插樁觀測區間約 9,073 次、卸載後約 9,990 次，檢查時核心物件已回到基準。[實測資料與產物雜湊](../tests/acceptance/evidence/results.json)
+在相同 fixture 上，僅啟用核心 uprobe 計數的對照實驗（舊紀錄僅 3 組配對，PRD 方法要求至少 5 組）得到 CPU 增幅中位數 72.86%，14,995 次呼叫與核心計數相符。連結檢查（`link-inspection`）只證明發布版持有一條 `uprobe_multi` 連結；Linux 6.6 的 link info 不回報 PID（`reported_pid: null`），故該紀錄不能證明 PID 限定。PID 限定由 attach 呼叫（`UProbeScope::OneProcess`）與探針內的 PID 比對推得；`tests/acceptance/link_inspection.py` 另以同一執行檔的第二個程序做行為測試（`PID_SCOPE_BEHAVIOUR`），本工作目錄已執行一次通過，尚未納入 `evidence/`。這些數據描述本機模擬環境。以每秒 10,000 次為壓測目標，實測無探針約 9,999 次、插樁觀測區間約 9,073 次、卸載後約 9,990 次，檢查時核心物件已回到基準。[實測資料與產物雜湊](../tests/acceptance/evidence/results.json)
+
+benchmark.py 已修正：不再於視窗邊界截斷請求，達成率低於 99% 會標為不足，暖機長度可由 `ALD_WARMUP_SECONDS` 設定（預設 10 秒）並記錄；trap_floor 改為 5 組配對；另加非閘門的延伸量測（單一連續 30 秒 session，250 hits/s、1% 取樣，偏離 PRD 的 1,000 hits/s）。這些修改尚未重跑完整基準，上表仍是舊數據。
+
+工作流程現將各測試分成獨立步驟，效能閘門最後執行且必須在 KVM 下（否則拒絕），最後一步統計失敗的步驟。尚未在 GitHub 上執行過。
 
 此工作目錄沒有 Git 遠端。GitHub 工作流程已寫入專案。遠端 CI 執行、issue / PR 對照與負責人簽核須由具備對應專案權限的維護者完成。

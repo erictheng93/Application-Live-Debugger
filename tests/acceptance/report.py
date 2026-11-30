@@ -34,6 +34,14 @@ def checked_workloads(data):
     return stats
 
 
+def run_env(name, data):
+    """The runner's single ALD_ENV line; every log must carry one so evidence can be tied to exact bytes."""
+    found = records(data, "ALD_ENV")
+    if len(found) != 1:
+        raise ValueError(f"{name} log lacks exactly one ALD_ENV record (NFR-06)")
+    return found[0]
+
+
 def compact(row):
     spans = row["segments"]
     summary = {k:row[k] for k in ("pair", "attached", "rate", "achieved_hz", "cpu_percent", "p95_ns", "p99_ns")}
@@ -61,6 +69,14 @@ def main():
     if any([line for line in data.splitlines() if line.startswith(b"ALD_GUEST_EXIT=")]
            != [b"ALD_GUEST_EXIT=0"] for data in (matrix, floor)):
         raise ValueError("a correctness or count-only guest failed")
+    envs = {k: run_env(k, data) for k, data in results.items()}
+    for name in ("ald-agent", "ald-ebpf"):
+        digests = {k: e["sha256"].get(name) for k, e in envs.items()}
+        if len(set(digests.values())) != 1 or None in digests.values():
+            raise ValueError(f"{name} digests differ between logs: {digests}")
+    if len({e["host"].get("git_commit") for e in envs.values()}) != 1 or any(
+            e["host"].get("accelerator") != envs["benchmark"]["host"].get("accelerator") for e in envs.values()):
+        raise ValueError("logs come from different commits or accelerators")
     gate, = records(benchmark, "PERFORMANCE_GATE")
     captures = records(matrix, "CAPTURE_TRUTH")
     truth = records(matrix, "TRUTH_VALUES")
@@ -77,7 +93,7 @@ def main():
     workloads = checked_workloads(benchmark)
     checked_workloads(floor)
     pairs = records(benchmark, "PAIR")
-    if len(pairs) != 5 or len(records(floor, "TRAP_PAIR")) != 3:
+    if len(pairs) != 5 or len(records(floor, "TRAP_PAIR")) != 5:
         raise ValueError("missing paired observations")
     env, = records(benchmark,"ENV")
     matrix_env = records(matrix, "MATRIX_ARTIFACTS")
@@ -104,7 +120,8 @@ def main():
         for workload in (baseline, probed):
             spans = workload["segments"]
             full_windows &= (workload["rate"] == 1000 and sum(s["requested_hits"] for s in spans) == 30_000
-                             and all(s["hits"] == s["requested_hits"] for s in spans))
+                             and all(s["hits"] == s["requested_hits"] and s["hits"] / s["elapsed"] >= 0.99 * 1000
+                                     for s in spans))
         full_windows &= all(s["attached_after_load"] and s["session"]["captured"] > 0 for s in probed["segments"])
     if thresholds != gate["thresholds"] or full_windows != gate["traffic_and_attachment"]:
         raise ValueError("reported performance gate disagrees with paired measurements")
@@ -119,7 +136,10 @@ def main():
     if exits != [f"ALD_GUEST_EXIT={int(not passed)}"]:
         raise ValueError("benchmark process status disagrees with the measured gate")
     trap, = records(floor,"TRAP_SUMMARY")
-    report = {"environment":env, "matrix_matches_benchmark":same_capture,
+    extended = {"pairs": records(benchmark, "EXTENDED_PAIR"), "summary": records(benchmark, "EXTENDED_SUMMARY")}
+    if len(extended["pairs"]) != 5 or len(extended["summary"]) != 1:
+        raise ValueError("missing the labelled extended single-session measurement")
+    report = {"run_env":envs, "extended_single_session_non_gating":extended, "environment":env, "matrix_matches_benchmark":same_capture,
               "floor_fixture_matches_benchmark":same_floor, "benchmark_passed":passed,"gate":gate, "paired_summary":summary,
               "per_pair":pairs, "workloads":[compact(r) for r in workloads], "single_session":single,
               "stress":stress, "count_only_perf_uprobe":{"environment":floor_env[0], "summary":trap, "pairs":records(floor,"TRAP_PAIR")},

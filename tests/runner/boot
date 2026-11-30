@@ -4,9 +4,10 @@ set -o pipefail
 cd /tmp
 mkdir work
 cp -R /payload/. work/
+accel=${ALD_ACCEL:-tcg}
+printf 'qemu_version\t%s\naccelerator\t%s\n' "$(qemu-system-x86_64 --version | head -1)" "$accel" >> work/ald-host.tsv
 find work -print0 | cpio --null -o -H newc | gzip -1 > payload.cpio.gz
 cat /guest.cpio.gz payload.cpio.gz > initramfs
-accel=${ALD_ACCEL:-tcg}
 cpu=max
 if [ "$accel" = kvm ]; then cpu=host; fi
 echo "QEMU accelerator: $accel"

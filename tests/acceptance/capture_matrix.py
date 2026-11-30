@@ -1,6 +1,7 @@
 """Compare every delivered event from actual Linux probes with the fixture truth table."""
 import hashlib
 import json
+import os
 import shutil
 from pathlib import Path
 
@@ -8,7 +9,44 @@ from live import ENTRY, LOCAL, RETURN, Live
 from matrix import lookup
 
 
+def load_bias(pid, binary):
+    """Return (load bias, executable mapping start, its file offset) of the fixture image."""
+    path = os.path.realpath(binary)
+    rows = [line.split(None, 5) for line in Path(f"/proc/{pid}/maps").read_text().splitlines()]
+    mine = [(int(r[0].split("-")[0], 16), int(r[0].split("-")[1], 16), r[1], int(r[2], 16))
+            for r in rows if len(r) == 6 and r[5] == path]
+    first = min(mine)
+    return first[0] - first[3], [m for m in mine if "x" in m[2]]
+
+
+def check_aslr(binary="./fixture-3"):
+    """PIE is only evidence if the guest randomizes: two loads must differ and the same file offset must resolve."""
+    mode = int(Path("/proc/sys/kernel/randomize_va_space").read_text())
+    assert mode != 0, "guest has ASLR disabled"
+    site = lookup(binary, "fixture_quantity", "sequence")
+    code = Path(binary).read_bytes()
+    want = code[site["file_offset"]:site["file_offset"] + 16]
+    biases = []
+    for _ in range(3):
+        with Live(fixture=binary, fields=[ENTRY]) as live:
+            bias, executable = load_bias(live.fixture.pid, binary)
+            # Resolve the same file offset through this process's own mapping and read the live code bytes.
+            start, end, _, pgoff = next(m for m in executable if m[3] <= site["file_offset"] < m[3] + m[1] - m[0])
+            address = start + site["file_offset"] - pgoff
+            with open(f"/proc/{live.fixture.pid}/mem", "rb") as mem:
+                mem.seek(address)
+                assert mem.read(16) == want, "file offset does not resolve to the expected code"
+            session = live.inspect(ENTRY, count=3)
+            assert [live.hit(n) for n in range(3)] == ["0,-50,-847", "1,-49,-830", "2,-48,-813"]
+            assert [e["result"]["value"] for e in live.wait(session)["events"]] == [0, 1, 2]
+            biases.append(bias)
+    assert len(set(biases)) > 1, f"ASLR produced identical load bases {biases}"
+    print("ASLR_CHECK", json.dumps({"randomize_va_space": mode, "load_bias": [hex(b) for b in biases],
+                                    "file_offset": site["file_offset"], "elf_type": "ET_DYN"}), flush=True)
+
+
 def main():
+    check_aslr()
     print("MATRIX_ARTIFACTS", json.dumps({name:hashlib.sha256(Path(name).read_bytes()).hexdigest()
           for name in ("ald-agent", "ald", "ald-artifact", "ald-ebpf")}), flush=True)
     line, = [i for i, text in enumerate(Path("synchronous.rs").read_text().splitlines(), 1)

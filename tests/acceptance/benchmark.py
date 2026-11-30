@@ -53,7 +53,9 @@ def traffic(live, rate, seconds, stop=None, batch_size=1, samples=None):
         if wait > 0:
             time.sleep(wait / 1e9)
         start = time.monotonic_ns()
-        if start >= origin + duration or (stop is not None and stop.is_set()):
+        # Without a stop event every requested call is sent even if the window overruns; the overrun
+        # shows up in elapsed time and the achieved rate instead of silently shrinking the request count.
+        if stop is not None and (start >= origin + duration or stop.is_set()):
             break
         stop_index = min(index + batch_size, count)
         if batch_size > 1:
@@ -74,7 +76,7 @@ def traffic(live, rate, seconds, stop=None, batch_size=1, samples=None):
     final_usage = [group_usage(pids) for pids in groups]
     rss = [max(peak, final[1]) for peak, final in zip(rss, final_usage)]
     ticks = [final[0] - before[0] for final, before in zip(final_usage, usage)]
-    return samples, {"start_ns": origin, "elapsed": elapsed, "hits": len(samples),
+    return samples, {"start_ns": origin, "elapsed": elapsed, "hits": len(samples), "requested_seconds": seconds,
                      "requested_hits": count, "cpu_ticks": ticks, "peak_rss_bytes": rss}
 
 
@@ -161,6 +163,38 @@ def single_session(live):
     return expired and load["elapsed"] >= 30
 
 
+WARMUP_SECONDS = int(os.environ.get("ALD_WARMUP_SECONDS", "10"))
+EXTENDED_HZ = 250  # fixture-only: 1% of 250/s is ~2.5 events/s, so ~75 events fit one 30 s session's 100-event cap.
+
+
+def window_complete(rate, segment):
+    """Requested count sent and the offered rate sustained within 1% (a real shortfall, not a loop artefact)."""
+    return segment["hits"] == segment["requested_hits"] and segment["hits"] / segment["elapsed"] >= 0.99 * rate
+
+
+def extended_single_session(live):
+    """Additional, non-gating measurement: one uninterrupted 30 s session per side with a lowered offered rate."""
+    increases = {key: [] for key in ("cpu_percent", "p95_ns", "p99_ns")}
+    for pair in range(5):
+        observations = {}
+        for attached in (bool(pair % 2), not bool(pair % 2)):
+            observations[attached] = workload(live, EXTENDED_HZ, [30], attached, f"extended_{pair}")
+        base, probe = observations[False], observations[True]
+        segment, = probe["segments"]
+        deltas = {key: (probe[key] / base[key] - 1) * 100 for key in increases}
+        for key, value in deltas.items():
+            increases[key].append(value)
+        emit("EXTENDED_PAIR", {"pair": pair, "increase_percent": deltas, "reason": segment["session"]["reason"],
+                               "captured": segment["session"]["captured"], "dropped": segment["session"]["dropped"],
+                               "attached_for_whole_load": segment["attached_after_load"],
+                               "baseline_complete": window_complete(EXTENDED_HZ, base["segments"][0]),
+                               "probed_complete": window_complete(EXTENDED_HZ, segment)})
+    emit("EXTENDED_SUMMARY", {"offered_hz": EXTENDED_HZ, "sample_percent": 1, "max_events": 100, "window_seconds": 30,
+                              "deviates_from_prd": "offered rate is 250/s instead of 1000/s so that one 1% session needs ~30 s to reach the 100-event cap (PRD NFR-03 vs 7.1)",
+                              "gating": False,
+                              "increase_percent": {k: {"median": statistics.median(v), "worst": max(v)} for k, v in increases.items()}})
+
+
 def main():
     jit = Path("/proc/sys/net/core/bpf_jit_enable")
     emit("ENV", {"bpf_jit_enable":jit.read_text().strip() if jit.exists() else None,"kernel":os.uname().release,"arch":os.uname().machine,
@@ -169,13 +203,13 @@ def main():
          "bpf":subprocess.check_output(["bpftool","version"],text=True).strip(),
          "sha256":{p:hashlib.sha256(Path(p).read_bytes()).hexdigest() for p in ("ald-fixture","ald-agent","ald-ebpf")},
          "clock_ticks_per_second":os.sysconf("SC_CLK_TCK"),"cpu_groups":["fixture","agent and watchdog"],
-         "sample_percent":1,"optimization":"release opt-level=3 debuginfo=2 strip=none"})
+         "sample_percent":1,"warmup_seconds":WARMUP_SECONDS,"optimization":"release opt-level=3 debuginfo=2 strip=none"})
     increments = {key: [] for key in ("cpu_percent", "p95_ns", "p99_ns")}
     sufficient = True
     with Live(sample=1) as live:
-        traffic(live, 1000, 2)
+        traffic(live, 1000, WARMUP_SECONDS)
         warmup = live.inspect(ENTRY)
-        traffic(live, 1000, 2)
+        traffic(live, 1000, WARMUP_SECONDS)
         finished = live.cli("cancel", warmup)
         if not finished["probe_detached"] or not finished["captured"]:
             raise RuntimeError("probed warm-up failed")
@@ -190,14 +224,16 @@ def main():
                 if deltas[key] is not None:
                     increments[key].append(deltas[key])
             for stats in (base,probe):
-                sufficient &= all(s["hits"] == s["requested_hits"] for s in stats["segments"])
+                sufficient &= all(window_complete(1000, s) for s in stats["segments"])
             sufficient &= all(s["attached_after_load"] and s["session"]["captured"] > 0 for s in probe["segments"])
             emit("PAIR", {"pair":pair,"increase_percent":deltas,
                           "absolute_cpu_increase_points":probe["cpu_percent"]-base["cpu_percent"]})
         summary = {k:{"median":statistics.median(v),"worst":max(v)} for k,v in increments.items() if v}
         emit("PAIRED_SUMMARY", {"requested_traffic_and_attachment":sufficient,"increase_percent":summary,
+                                "warmup_seconds":WARMUP_SECONDS,
                                 "sample_windows":"six consecutive budgeted 5s windows per side; gaps logged"})
         covered_single_session = single_session(live)
+        extended_single_session(live)
 
         def bpf_objects():
             return {kind:{entry["id"] for entry in json.loads(subprocess.check_output(["bpftool","-j",kind,"show"]))}

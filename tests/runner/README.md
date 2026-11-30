@@ -13,3 +13,5 @@ tests/runner/run.sh "$payload"
 ```
 
 Record the selected accelerator with every benchmark. TCG timings include software CPU emulation. Use the intended hardware for release performance measurements.
+
+Every guest run prints one `ALD_ENV` JSON line before the job starts: kernel, CPU model, QEMU version, accelerator, rustc, the eBPF nightly, bpf-linker, build flags, git commit and SHA-256 of every payload file (agent, eBPF object, fixtures, harness scripts) and of the runner scripts. `tests/acceptance/report.py` refuses logs whose agent or eBPF digests, commit or accelerator differ. With `ALD_ACCEL=kvm` the runner opens `/dev/kvm` read-write inside the capability-less container first and exits 2 if that fails. On a GitHub-hosted runner the device needs mode 0666 (udev rule in `.github/workflows/phase-one.yml`).

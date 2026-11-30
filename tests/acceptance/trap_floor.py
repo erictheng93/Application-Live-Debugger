@@ -47,7 +47,7 @@ def main():
     increases = {key:[] for key in ("cpu_percent", "p95_ns", "p99_ns")}
     with Live(sample=1) as live:
         workload(live, 1000, [1], False, "unattached_warmup")
-        for pair in range(3):
+        for pair in range(5):
             observations = {}
             for counted in (bool(pair % 2), not bool(pair % 2)):
                 if counted:

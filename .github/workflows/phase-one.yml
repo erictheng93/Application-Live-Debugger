@@ -7,18 +7,37 @@ on:
 permissions:
   contents: read
 
+env:
+  CARGO_TERM_COLOR: never
+
 jobs:
   verify:
     runs-on: ubuntu-24.04
-    timeout-minutes: 100
+    timeout-minutes: 150
     defaults:
       run:
+        # GitHub runs an explicit `bash` as `bash -e -o pipefail`, so `| tee` keeps a failing exit status.
         shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Prepare evidence directory and KVM
+        id: kvm
+        run: |
+          mkdir -p target/release-evidence
+          # Hosted runners ship /dev/kvm root:kvm 0660. The runner container drops every capability, so the
+          # device must be world-accessible for QEMU to open it.
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm || true
+          if [ -c /dev/kvm ] && [ -r /dev/kvm ] && [ -w /dev/kvm ]; then accel=kvm; else accel=tcg; fi
+          echo "ALD_ACCEL=$accel" >> "$GITHUB_ENV"
+          echo "runner accelerator for functional suites: $accel" | tee target/release-evidence/accelerator.txt
+          if [ "$accel" != kvm ]; then echo "::warning::No usable /dev/kvm; functional suites run under TCG and the performance gate will refuse to run"; fi
       - name: Install pinned Rust toolchains and BPF linker
+        id: toolchains
         run: |
           rustup toolchain install 1.99.0 --profile minimal --component rustfmt,clippy,llvm-tools-preview --target x86_64-unknown-linux-musl
           rustup toolchain install nightly-2026-09-28 --profile minimal --component rust-src,clippy --target x86_64-unknown-linux-musl
@@ -27,44 +46,170 @@ jobs:
           echo "0e9b2b30f68898177f1cb6f0ecbfa909a82479473a49a0ef66529fd088e3e410  $linker" | sha256sum -c -
           tar --zstd -xf "$linker" -C "$HOME/.cargo/bin" bpf-linker
           bpf-linker --version
-      - name: Format, lint and test
+      - name: Record build environment
+        id: environment
+        continue-on-error: true
         run: |
-          cargo fmt --check
-          cargo fmt --manifest-path probe/Cargo.toml --all --check
-          cargo clippy --locked --all-targets -- -D warnings
-          cargo clippy --locked --manifest-path probe/Cargo.toml --all-targets -- -D warnings
-          AYA_BPF_TARGET_ARCH=x86_64 CARGO_TARGET_BPFEL_UNKNOWN_NONE_RUSTFLAGS="-C target-cpu=v3" cargo +nightly-2026-09-28 clippy --locked -Z build-std=core --manifest-path probe/Cargo.toml --target bpfel-unknown-none --release -p ald-ebpf -- -D warnings
-          cargo test --locked
-          cargo test --locked --manifest-path probe/Cargo.toml
-      - name: Audit dependencies and generate SBOMs
+          {
+            uname -a
+            grep -m1 'model name' /proc/cpuinfo
+            rustc -V; rustc +nightly-2026-09-28 -V; cargo -V; bpf-linker --version
+            docker version --format 'docker {{.Server.Version}} {{.Server.Arch}}'
+            echo "ALD_ACCEL=$ALD_ACCEL"
+          } 2>&1 | tee target/release-evidence/environment.txt
+      - name: Format check
+        id: fmt
+        continue-on-error: true
+        run: |
+          rc=0
+          cargo fmt --check 2>&1 | tee target/release-evidence/fmt.log || rc=1
+          cargo fmt --manifest-path probe/Cargo.toml --all --check 2>&1 | tee -a target/release-evidence/fmt.log || rc=1
+          exit $rc
+      - name: Clippy (runtime and probe workspaces)
+        id: clippy
+        continue-on-error: true
+        run: |
+          rc=0
+          cargo clippy --locked --all-targets -- -D warnings 2>&1 | tee target/release-evidence/clippy.log || rc=1
+          cargo clippy --locked --manifest-path probe/Cargo.toml --all-targets -- -D warnings 2>&1 | tee -a target/release-evidence/clippy.log || rc=1
+          exit $rc
+      - name: Clippy (eBPF object)
+        id: clippy_ebpf
+        continue-on-error: true
+        run: |
+          AYA_BPF_TARGET_ARCH=x86_64 CARGO_TARGET_BPFEL_UNKNOWN_NONE_RUSTFLAGS="-C target-cpu=v3" cargo +nightly-2026-09-28 clippy --locked -Z build-std=core --manifest-path probe/Cargo.toml --target bpfel-unknown-none --release -p ald-ebpf -- -D warnings 2>&1 | tee target/release-evidence/clippy-ebpf.log
+      - name: Unit and integration tests (runtime)
+        id: test_runtime
+        continue-on-error: true
+        run: |
+          cargo test --locked 2>&1 | tee target/release-evidence/cargo-test.log
+      - name: Unit tests (probe workspace)
+        id: test_probe
+        continue-on-error: true
+        run: |
+          cargo test --locked --manifest-path probe/Cargo.toml 2>&1 | tee target/release-evidence/cargo-test-probe.log
+      - name: Install supply-chain tools
+        id: install_supply_chain
+        continue-on-error: true
         run: |
           cargo install --locked cargo-audit --version 0.22.2
           cargo install --locked cargo-deny --version 0.22.2
           cargo install --locked cargo-cyclonedx --version 0.5.10
-          scripts/release/supply-chain.sh
-      - name: Verify release fixtures and live capture
+      - name: Audit dependencies and generate SBOMs
+        id: supply_chain
+        continue-on-error: true
         run: |
-          mkdir -p target/release-evidence
+          scripts/release/supply-chain.sh 2>&1 | tee target/release-evidence/supply-chain.log
+          cp tests/acceptance/evidence/supply-chain-summary.json target/release-evidence/
+      - name: Target identity
+        id: identity
+        continue-on-error: true
+        run: |
           scripts/release/target-identity.sh 2>&1 | tee target/release-evidence/identity.log
+      - name: Generated parser properties
+        id: parser_properties
+        continue-on-error: true
+        run: |
           cargo build --locked --release --bin ald-artifact
           python3 tests/parser_properties.py target/release/ald-artifact 2>&1 | tee target/release-evidence/parser-properties.log
+      - name: Parser sandbox
+        id: parser_guard
+        continue-on-error: true
+        run: |
           tests/parser-guard.sh 2>&1 | tee target/release-evidence/parser.log
+      - name: Kernel probe checks
+        id: kernel_probes
+        continue-on-error: true
+        run: |
           probe/check-kernel.sh 2>&1 | tee target/release-evidence/probes.log
+      - name: Optimization matrix, PIE/ASLR and live capture
+        id: matrix
+        continue-on-error: true
+        run: |
           tests/acceptance/build-matrix.sh live 2>&1 | tee target/release-evidence/matrix.log
+      - name: Location expressions
+        id: locations
+        continue-on-error: true
+        run: |
           tests/locations/run.sh 2>&1 | tee target/release-evidence/locations.log
+      - name: Emergency disable and CPU guard
+        id: protection
+        continue-on-error: true
+        run: |
           tests/protection/run.sh 2>&1 | tee target/release-evidence/protection.log
+      - name: Audit and control plane
+        id: control
+        continue-on-error: true
+        run: |
           tests/agent-control.sh 2>&1 | tee target/release-evidence/control.log
+      - name: Session end to end
+        id: e2e
+        continue-on-error: true
+        run: |
           tests/session-e2e.sh 2>&1 | tee target/release-evidence/e2e.log
-      - name: Validate release checksums
-        run: scripts/release/checksums.sh
-      - name: Verify sustained stress and ring pressure
-        run: tests/acceptance/run-benchmark.sh stress 2>&1 | tee target/release-evidence/stress.log
-      - name: Measure the release performance gate
-        run: tests/acceptance/run-benchmark.sh 2>&1 | tee target/release-evidence/benchmark.log
+      - name: uprobe_multi link and PID scoping
+        id: link
+        continue-on-error: true
+        run: |
+          tests/acceptance/run-benchmark.sh link_inspection 2>&1 | tee target/release-evidence/link-inspection.log
+      - name: Release checksums
+        id: checksums
+        continue-on-error: true
+        run: |
+          scripts/release/checksums.sh 2>&1 | tee target/release-evidence/checksums.log
+      - name: Sustained stress and ring pressure
+        id: stress
+        continue-on-error: true
+        run: |
+          tests/acceptance/run-benchmark.sh stress 2>&1 | tee target/release-evidence/stress.log
+      - name: Count-only uprobe control experiment (hardware acceleration required)
+        id: trap_floor
+        env:
+          ALD_ACCEL: kvm
+        continue-on-error: true
+        run: |
+          tests/acceptance/run-benchmark.sh trap_floor 2>&1 | tee target/release-evidence/trap-floor.log
+          grep -q '^QEMU accelerator: kvm$' target/release-evidence/trap-floor.log
+      - name: Release performance gate (hardware acceleration required; runs last)
+        id: benchmark
+        env:
+          ALD_ACCEL: kvm
+        continue-on-error: true
+        run: |
+          # A TCG measurement must never be read as a native result: ALD_ACCEL=kvm makes the runner refuse to
+          # start without an openable /dev/kvm, and the log is checked again for the accelerator that was used.
+          set +e
+          tests/acceptance/run-benchmark.sh 2>&1 | tee target/release-evidence/benchmark.log
+          status=${PIPESTATUS[0]}
+          set -e
+          grep -q '^QEMU accelerator: kvm$' target/release-evidence/benchmark.log || { echo "::error::benchmark did not run under KVM"; exit 1; }
+          grep -q '"accelerator":"kvm"' target/release-evidence/benchmark.log || { echo "::error::ALD_ENV does not record kvm"; exit 1; }
+          exit "$status"
+      - name: Assemble the performance report
+        id: report
+        continue-on-error: true
+        run: |
+          python3 tests/acceptance/report.py target/release-evidence/matrix.log target/release-evidence/benchmark.log target/release-evidence/trap-floor.log target/release-evidence/report
       - name: Retain verification evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: phase-one-verification
-          path: target/release-evidence/
+          path: |
+            target/release-evidence/
+            target/acceptance/*/*.jsonl
           if-no-files-found: warn
+      - name: Fail the job if any suite failed
+        if: always()
+        env:
+          STEPS: ${{ toJSON(steps) }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          steps = json.loads(os.environ["STEPS"])
+          bad = sorted(name for name, state in steps.items() if state.get("outcome") in ("failure", "cancelled"))
+          skipped = sorted(name for name, state in steps.items() if state.get("outcome") == "skipped")
+          print("failed suites:", bad or "none")
+          print("skipped suites:", skipped or "none")
+          sys.exit(1 if bad or skipped else 0)
+          PY

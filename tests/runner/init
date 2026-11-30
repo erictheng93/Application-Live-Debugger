@@ -21,6 +21,7 @@ exec </dev/console >/dev/console 2>&1
     bpftool map show pinned /sys/fs/bpf/ald_check
     rm /sys/fs/bpf/ald_check
     cd /work
+    python3 /ald_env.py
     if test -f run; then /bin/sh -e ./run; fi
 )
 status=$?

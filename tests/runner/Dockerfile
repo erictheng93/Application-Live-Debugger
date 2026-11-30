@@ -4,7 +4,7 @@ RUN apk add --no-cache cpio && apk add --no-cache --no-scripts linux-virt=6.6.14
     && mkdir -p /guest/etc/apk && cp -r /etc/apk/keys /etc/apk/repositories /guest/etc/apk/ \
     && apk --root /guest --initdb add --no-cache --no-scripts alpine-base binutils bpftool=6.6.31-r0 python3 \
     && chroot /guest /bin/busybox --install -s /bin
-COPY init /guest/init
+COPY init ald_env.py /guest/
 RUN mkdir -p /guest/dev /guest/proc /guest/sys /guest/work /guest/tmp \
     && cd /guest && find . | cpio -o -H newc | gzip -1 > /guest.cpio.gz
 

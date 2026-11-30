@@ -33,6 +33,15 @@ def lookup(binary, function, variable, line=None):
     raise RuntimeError(f"unexpected resolver result {result!r}")
 
 
+def assert_pie(binary):
+    """Every fixture must be a position-independent ET_DYN image (PRD 2.2 PIE/ASLR matrix)."""
+    kind = next(line.split(":", 1)[1].split()[0] for line in output("readelf", "-hW", binary).splitlines()
+                if line.strip().startswith("Type:"))
+    if kind != "DYN":
+        raise ValueError(f"{binary} is not ET_DYN: {kind}")
+    return kind
+
+
 def check_site(binary, code, info, positions, width, expected_line):
     pc = info["pc"]
     if pc not in positions or info["byte_width"] != width:
@@ -56,6 +65,8 @@ def check_site(binary, code, info, positions, width, expected_line):
 
 def main():
     print(Path("toolchain.txt").read_text())
+    print("PIE_STATIC", json.dumps({name: assert_pie(name) for name in
+          [f"./fixture-{opt}" for opt in range(4)] + ["scopes", "scopes-folded", "unwind"]}, sort_keys=True), flush=True)
     local_line, = (i for i, line in enumerate(Path("synchronous.rs").read_text().splitlines(), 1)
                    if line.strip() == "subtotal + 3")
     for opt in range(4):
