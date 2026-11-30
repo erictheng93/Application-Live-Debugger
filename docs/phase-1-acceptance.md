@@ -6,13 +6,22 @@
 
 | # | 項目 | 你要做什麼 | 我驗收時看什麼 |
 | --- | --- | --- | --- |
-| 0 | agent 無聲結束 | 再次發生時，用新增的診斷訊息確認 agent 經由哪條路徑結束。若確認是 watchdog 在負載下誤殺，檢討 3 秒門檻或心跳的排程方式。 | 找到原因並有對應的回歸測試；或連續多次 CI 的 performance 測試都跑到門檻判定。 |
+| 0a | watchdog 誤殺 | 以 watchdog 持續獲得排程的時間判斷 agent 是否停滯。若 watchdog 自身也曾停頓，重新觀察心跳。 | agent 與 watchdog 同時 SIGSTOP 超過 3 秒後恢復，agent 存活；只停 agent 時仍會被殺，核心物件在 5 秒內回收。 |
+| 0b | 壓力後物件檢查 | 在首次掛載前記錄 map、program、link 基線。壓測後核對完整集合與 agent 存活狀態。 | 修正版在連續多輪 CI performance 均輸出 `PERFORMANCE_GATE`；NFR-03 門檻是否通過另行記錄。 |
+| 1 | NFR-03 | 依 PRD §9.2 在適用的 x86-64 環境做五組配對量測。 | 流量與掛載條件成立，CPU、P95、P99 增幅依序符合 5%、5%、10% 上限。 |
+| 2 | FR-107 | 依「返回探針與展開」記錄支援範圍與待決限制。 | 返回值、耗時及展開行為有對應實測，支援範圍取得簽核。 |
+| 3 | 證據更新 | 依「證據一致性限制」重跑發布候選版本。 | 能從提交、產物雜湊及原始紀錄重現驗收結果。 |
+| 4 | chrono 簽核 | 由維護者審核 RUSTSEC-2026-0543 的例外。 | 有明確的例外核准或完成相依套件修正。 |
 
-**第 0 項仍待驗收。** 在 `c3030ee` 的 KVM count-only 對照實驗，第 3 組量測出現 `agent_failed: watchdog killed a stalled agent`。這確認 watchdog 走到送出 SIGKILL 的路徑。心跳由 Tokio 每 250 ms 排程，watchdog 的讀取逾時為 3 秒，但其他非中斷讀取錯誤也會輸出同一訊息。該次紀錄缺少讀取錯誤種類和最後一次心跳時間，尚無法判定是否為負載下誤殺。[performance 工作紀錄](https://github.com/erictheng93/Application-Live-Debugger/actions/runs/46390111862/job/141750153682)
+0a 保留 250 ms 心跳與 3 秒停滯門檻。獨立 watchdog 每 500 ms 觀察一次；若兩次觀察相隔超過 1 秒，便從恢復後重新計時。agent 內部檢查 capture worker 的工作也採用相同規則，避免在恢復時先於 worker 執行而自行中止。心跳通道讀取錯誤另有診斷，並保留終止失去監控之 agent 的行為。[觀察邏輯](../src/agent/watchdog.rs)、[Linux 回歸測試](../tests/session_e2e.py)
 
-同一工作另啟 agent 執行正式 benchmark，五組配對均完成。壓測後物件集合在 5 秒內未回到基線（`reclaimed_objects: false`），流程在輸出 `PERFORMANCE_GATE` 前中止。前一次 CI 則在 `inspect` 回報 `agent_unavailable` 時中止，當時沒有退出診斷。[前一次 performance 工作紀錄](https://github.com/erictheng93/Application-Live-Debugger/actions/runs/46387363692/job/141740954402)
+`c3030ee` 的 count-only 對照實驗在沒有 capture session 時走到 watchdog 的 SIGKILL 分支。該版會將讀取逾時和其他非中斷讀取錯誤一併處理；該輪沒有記錄宿主暫停或心跳排程延遲。更早的 `agent_unavailable` 也沒有退出診斷，無法追認為同一原因。[count-only 工作紀錄](https://github.com/erictheng93/Application-Live-Debugger/actions/runs/46390111862/job/141750153682)
 
-同次 Linux `verify` 工作全數通過。agent 的 panic 測試檢查 stderr 包含診斷前綴且未洩漏 canary，端到端測試也通過。逐字比對錯誤碼的測試讀取的是 CLI 或 `ald-artifact` 的 stderr。[Linux 驗證工作紀錄](https://github.com/erictheng93/Application-Live-Debugger/actions/runs/46390111862/job/141750153152)
+`71cc54f` 的 KVM 工作重現 0b：相較於壓測前，map ID 44、46、48 及 program ID 22 消失，沒有新增物件，agent 仍在執行。舊基線取在前一輪取消探針之後，可能包含核心仍在非同步回收的物件。修正將基線移到暖機與首次掛載之前，仍要求集合完全相等。count-only 也會檢查 agent 存活。該次 CI 的 verify 通過，performance 在門檻判定前結束。[物件差異與 agent 狀態](https://github.com/erictheng93/Application-Live-Debugger/actions/runs/46393446223/job/141761371277)
+
+本機驗證（OrbStack／QEMU TCG，Linux 6.6.142，基於 `71cc54f` 的工作樹）：兩個程序同停 4 秒後，同一 session 仍為 active；只停 agent 時，3.3458 秒內完成終止及物件回收。最終 benchmark 完成五組配對，`traffic_and_attachment` 與 `reclaimed_objects` 皆為 true，CPU、P95、P99 三項門檻皆為 false，故正常以狀態碼 1 結束。0a 已通過本機回歸；0b 的連續 CI 驗收仍待推送後執行。[端到端測試入口](../tests/session-e2e.sh)、[benchmark 入口](../tests/acceptance/run-benchmark.sh)
+
+`c3030ee` 的 Linux `verify` 工作全數通過。agent 的 panic 測試檢查 stderr 包含診斷前綴且未洩漏 canary，端到端測試也通過。逐字比對錯誤碼的測試讀取的是 CLI 或 `ald-artifact` 的 stderr。[Linux 驗證工作紀錄](https://github.com/erictheng93/Application-Live-Debugger/actions/runs/46390111862/job/141750153152)
 
 ## 六項缺口複核
 

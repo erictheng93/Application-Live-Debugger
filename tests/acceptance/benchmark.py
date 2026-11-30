@@ -91,6 +91,11 @@ def traffic(live, rate, seconds, stop=None, batch_size=1, samples=None):
                      "requested_hits": count, "cpu_ticks": ticks, "peak_rss_bytes": rss}
 
 
+def bpf_objects():
+    return {kind: {entry["id"] for entry in json.loads(subprocess.check_output(["bpftool", "-j", kind, "show"]))}
+            for kind in ("map", "prog", "link")}
+
+
 def workload(live, rate, windows, attached, pair, batch_size=1):
     last_end = None
     series = []
@@ -130,6 +135,8 @@ def workload(live, rate, windows, attached, pair, batch_size=1):
     emit("LATENCY_RAW", {"pair": pair, "attached": attached, "rate": rate, "count":len(all_samples),
                          "format":"uint64le-ns+zlib+base64",
                          "samples":base64.b64encode(zlib.compress(all_samples.tobytes())).decode()})
+    if (exit_status := live.agent.poll()) is not None:
+        raise RuntimeError(f"agent exited during {pair}: {exit_status}")
     return stats
 
 
@@ -162,6 +169,9 @@ def main():
     increments = {key: [] for key in ("cpu_percent", "p95_ns", "p99_ns")}
     sufficient = True
     with Live(sample=SAMPLE_PERCENT) as live:
+        # A just-detached probe can still be visible while kernel reclamation finishes.
+        # Take the baseline before warm-up or any measurement creates a probe.
+        objects = bpf_objects()
         traffic(live, 1000, WARMUP_SECONDS)
         warmup = live.inspect(ENTRY, count=MAX_EVENTS, ttl=SESSION_TTL_SECONDS)
         traffic(live, 1000, WARMUP_SECONDS)
@@ -200,29 +210,25 @@ def main():
                                 "max_events":MAX_EVENTS,"offered_hz":1000,
                                 "sample_windows":"one uninterrupted session per probed side, attached before the window"})
 
-        def bpf_objects():
-            return {kind:{entry["id"] for entry in json.loads(subprocess.check_output(["bpftool","-j",kind,"show"]))}
-                    for kind in ("map","prog","link")}
-        objects = bpf_objects()
         stress_base = workload(live, 10000, [3], False, "stress_baseline")
         stress = workload(live, 10000, [3], True, "stress")
         recovery = workload(live, 10000, [3], False, "recovery")
         # The kernel frees BPF objects asynchronously after the last FD closes.
         deadline = time.monotonic() + 5
-        while bpf_objects() != objects and time.monotonic() < deadline:
+        while (after := bpf_objects()) != objects and time.monotonic() < deadline:
             time.sleep(0.1)
-        clean = bpf_objects() == objects
+        clean = after == objects
         emit("STRESS", {"baseline_hz":stress_base["achieved_hz"],"achieved_hz":stress["achieved_hz"],
                         "post_detach_hz":recovery["achieved_hz"],"reclaimed_objects":clean})
         if not clean:
-            # Name what differs: a leftover object is a leak, a missing one means the agent itself went away.
-            after = bpf_objects()
             emit("BPF_OBJECT_DIFF", {kind: {"extra": sorted(after[kind] - objects[kind]),
                                             "missing": sorted(objects[kind] - after[kind])} for kind in objects})
             for kind in objects:
                 print(subprocess.check_output(["bpftool", kind, "show"], text=True), flush=True)
             print("agent exit status", live.agent.poll(), flush=True)
             raise RuntimeError("stress run retained kernel resources")
+        if (exit_status := live.agent.poll()) is not None:
+            raise RuntimeError(f"agent exited before performance gate: {exit_status}")
         limits = {"cpu_percent":5, "p95_ns":5, "p99_ns":10}
         thresholds = {key: len(increments[key]) == PAIRS and max(increments[key]) <= limit
                       for key,limit in limits.items()}
