@@ -31,8 +31,18 @@ def process_groups(live):
 
 
 def group_usage(pids):
-    usage = [process_usage(pid) for pid in pids]
-    return sum(ticks for ticks, _ in usage), sum(rss for _, rss in usage)
+    # A short-lived resolver worker may be listed as an agent child and exit mid-window.
+    usage = {}
+    for pid in pids:
+        try:
+            usage[pid] = process_usage(pid)
+        except (FileNotFoundError, ProcessLookupError):
+            pass
+    return usage
+
+
+def group_rss(usage):
+    return sum(rss for _, rss in usage.values())
 
 
 def traffic(live, rate, seconds, stop=None, batch_size=1, samples=None):
@@ -41,7 +51,7 @@ def traffic(live, rate, seconds, stop=None, batch_size=1, samples=None):
     period = 1_000_000_000 // rate
     groups = process_groups(live)
     usage = [group_usage(pids) for pids in groups]
-    rss = [r for _, r in usage]
+    rss = [group_rss(u) for u in usage]
     if samples is None:
         samples = array.array("Q")
     origin = time.monotonic_ns()
@@ -67,14 +77,16 @@ def traffic(live, rate, seconds, stop=None, batch_size=1, samples=None):
                 raise RuntimeError("unexpected application response")
             samples.append(end - start)
         if index and index % rate == 0:
-            rss = [max(peak, group_usage(pids)[1]) for peak, pids in zip(rss, groups)]
+            rss = [max(peak, group_rss(group_usage(pids))) for peak, pids in zip(rss, groups)]
     remaining = (origin + duration - time.monotonic_ns()) / 1e9
     if remaining > 0 and stop is None:
         time.sleep(remaining)
     elapsed = (time.monotonic_ns() - origin) / 1e9
     final_usage = [group_usage(pids) for pids in groups]
-    rss = [max(peak, final[1]) for peak, final in zip(rss, final_usage)]
-    ticks = [final[0] - before[0] for final, before in zip(final_usage, usage)]
+    rss = [max(peak, group_rss(final)) for peak, final in zip(rss, final_usage)]
+    # Only processes alive at both ends contribute; the fixture, agent and watchdog always are.
+    ticks = [sum(final[pid][0] - before[pid][0] for pid in before if pid in final)
+             for final, before in zip(final_usage, usage)]
     return samples, {"start_ns": origin, "elapsed": elapsed, "hits": len(samples), "requested_seconds": seconds,
                      "requested_hits": count, "cpu_ticks": ticks, "peak_rss_bytes": rss}
 

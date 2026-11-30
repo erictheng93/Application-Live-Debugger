@@ -8,6 +8,8 @@ else
     payload=$(cd -- "$1" && pwd)
     test -f "$payload/run" || { echo "payload needs a run script" >&2; exit 2; }
 fi
+# The container drops CAP_DAC_OVERRIDE, so a mktemp -d payload (mode 0700) would be unreadable.
+chmod a+rx "$payload"
 trap 'rm -f "$payload/ald-host.tsv"; rmdir "$payload" 2>/dev/null || true' EXIT
 repo=$(CDPATH='' cd -- "$runner_dir/../.." && pwd)
 # One shared record of the host side of the build for the guest's ALD_ENV line.

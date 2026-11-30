@@ -100,6 +100,10 @@ def run():
         assert load['hits'] >= 100 and live.hit(100) == '100,50,853'
         emit('STRESS_PRESSURE', {'reason':result['reason'], 'dropped':result['dropped'],
                                 'captured':result['captured'], 'verified_responses':load['hits']})
+    # The kernel frees BPF objects asynchronously after the last FD closes.
+    deadline = time.monotonic() + 5
+    while objects() != initial and time.monotonic() < deadline:
+        time.sleep(0.1)
     if objects() != initial:
         raise RuntimeError('retained kernel objects after stress')
     emit('STRESS_CLEANUP', {'reclaimed_objects': True})
