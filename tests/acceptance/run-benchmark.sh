@@ -22,5 +22,12 @@ mkdir -p "$out/fixtures"
 cp fixtures/synchronous.rs "$out/fixtures/"
 tests/acceptance/build-fixture.sh fixtures/synchronous.rs "$out/ald-fixture" 3 abort
 { rustc -vV; rustc +nightly-2026-09-28 -vV; } > "$out/toolchain.txt"
-echo "ALD_PERFORMANCE_MODE=$mode ALD_WARMUP_SECONDS=${ALD_WARMUP_SECONDS:-10} python3 -u $suite.py" > "$out/run"
+# A serial write of a 29,000-sample record can take seconds on nested QEMU.
+# Flush guest RAM after the measured processes have exited, including on test failure.
+cat > "$out/run" <<'GUEST'
+ALD_LATENCY_FILE=$(mktemp)
+export ALD_LATENCY_FILE
+trap 'cat "$ALD_LATENCY_FILE"' EXIT
+GUEST
+echo "ALD_PERFORMANCE_MODE=$mode ALD_WARMUP_SECONDS=${ALD_WARMUP_SECONDS:-10} python3 -u $suite.py" >> "$out/run"
 ALD_DIRECT_SUITE="$suite" ALD_TIMEOUT="${ALD_TIMEOUT:-2400}" tests/runner/run.sh "$out"

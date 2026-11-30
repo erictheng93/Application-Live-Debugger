@@ -32,6 +32,7 @@ jobs:
             tail -30 target/release-evidence/direct-trap-floor.log | cut -c1-1000
             exit 1
           }
+          python3 tests/acceptance/report.py --floor-only target/release-evidence/direct-trap-floor.log
           grep -E '^(ALD_ENV|FLOOR_ENV|TRAP_PAIR|TRAP_SUMMARY) ' target/release-evidence/direct-trap-floor.log
       - name: Retain paired samples and provenance
         if: always()

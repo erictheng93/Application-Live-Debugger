@@ -15,7 +15,12 @@ from live import ENTRY, Live
 
 
 def emit(label, data):
-    print(label, json.dumps(data, separators=(",", ":"), sort_keys=True), flush=True)
+    record = json.dumps(data, separators=(",", ":"), sort_keys=True)
+    if label == "LATENCY_RAW" and (path := os.environ.get("ALD_LATENCY_FILE")):
+        with open(path, "a", encoding="ascii") as samples:
+            print(label, record, file=samples)
+    else:
+        print(label, record, flush=True)
 
 
 def process_usage(pid):
@@ -154,7 +159,7 @@ WINDOW_SECONDS = 29
 MAX_EVENTS = 100
 
 
-# Frozen candidate for the first physical-host baseline. Never select it from probed results.
+# Frozen candidate for the first direct Linux baseline. Never select it from probed results.
 REFERENCE_ITERATIONS = 50_000
 PROPOSED_CPU_LIMIT_US = 5.0
 
