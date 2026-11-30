@@ -24,6 +24,8 @@ pub struct Plan {
     pub session_id: u64,
     pub pid: u32,
     pub uid: u32,
+    /// The approved incarnation's starttime field from /proc/PID/stat (init time namespace).
+    pub start_time_ticks: u64,
     pub file_offset: u64,
     pub duration_seconds: u8,
     pub max_events: u8,
@@ -35,7 +37,7 @@ pub struct Plan {
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
 impl Plan {
-    fn wire(self, now: u64) -> Result<WirePlan, &'static str> {
+    fn wire(self, now: u64, task: TaskLayout) -> Result<WirePlan, &'static str> {
         let (operand, reg, argument) = match self.operand {
             Operand::Register(r) => (REGISTER, r, 0),
             Operand::RegisterBit(r) => (REGISTER_BIT, r, 0),
@@ -71,11 +73,37 @@ impl Plan {
                 Mode::CString => C_STRING,
             },
             reserved: [0; 6],
+            start_ticks: self.start_time_ticks,
+            leader_offset: task.leader,
+            start_offset: task.start,
         };
         if !w.valid() {
             return Err("invalid_plan");
         }
         Ok(w)
+    }
+}
+
+/// BTF offsets in task_struct of group_leader and start_boottime.
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+#[derive(Clone, Copy)]
+struct TaskLayout {
+    leader: u32,
+    start: u32,
+}
+
+/// Through 6.6.34, and in 6.7-6.9 (EOL, fixed only late in 6.9.y), uprobe_prog_run
+/// checks `current != link->task`, so a PID-filtered uprobe_multi program silently
+/// misses every thread but the one owning the PID. 6.6.35 and 6.10 check the mm.
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+fn thread_filter_fixed(release: &str) -> bool {
+    let mut parts = release.split(['.', '-', '+']);
+    let mut next = || parts.next().and_then(|n| n.parse::<u32>().ok());
+    match (next(), next(), next().unwrap_or(0)) {
+        (Some(6), Some(6), patch) => patch >= 35,
+        (Some(6), Some(minor), _) => minor >= 10,
+        (Some(major), Some(_), _) => major > 6,
+        _ => false,
     }
 }
 
@@ -98,6 +126,7 @@ mod tests {
             session_id: 1,
             pid: 1,
             uid: 1,
+            start_time_ticks: 1,
             file_offset: 1,
             duration_seconds: 1,
             max_events: 1,
@@ -106,6 +135,37 @@ mod tests {
             mode: Mode::Scalar,
             operand: Operand::Register(256),
         };
-        assert_eq!(plan.wire(10).err(), Some("invalid_plan"));
+        let task = TaskLayout {
+            leader: 8,
+            start: 16,
+        };
+        assert_eq!(plan.wire(10, task).err(), Some("invalid_plan"));
+        let plan = Plan {
+            operand: Operand::Register(5),
+            ..plan
+        };
+        assert!(plan.wire(10, task).is_ok());
+        assert!(plan.wire(10, TaskLayout { leader: 0, ..task }).is_err());
+    }
+
+    #[test]
+    fn rejects_kernels_without_the_thread_filter_fix() {
+        for (release, ok) in [
+            ("6.6.0", false),
+            ("6.6", false),
+            ("6.6.34", false),
+            ("6.6.35", true),
+            ("6.6.142-0-virt", true),
+            ("6.7.12", false),
+            ("6.9.12-arch1", false),
+            ("6.10.0", true),
+            ("6.12.1-generic", true),
+            ("7.0.0", true),
+            ("5.15.200", false),
+            ("6.6.x", false),
+            ("", false),
+        ] {
+            assert_eq!(thread_filter_fixed(release), ok, "{release}");
+        }
     }
 }

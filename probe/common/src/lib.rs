@@ -1,7 +1,9 @@
 //! Internal little-endian wire format. All padding is explicit.
 #![no_std]
 
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
+/// Linux reports /proc/PID/stat starttime in USER_HZ ticks (100 on x86-64).
+pub const NS_PER_TICK: u64 = 10_000_000;
 pub const REGISTER: u8 = 1;
 pub const MEMORY: u8 = 2;
 pub const REGISTER_VALUE: u8 = 3;
@@ -34,6 +36,11 @@ pub struct WirePlan {
     pub operand: u8,
     pub mode: u8,
     pub reserved: [u8; 6],
+    /// Thread-group start time in /proc/PID/stat ticks, checked in BPF on every hit.
+    pub start_ticks: u64,
+    /// BTF-verified offsets of task_struct.group_leader and task_struct.start_boottime.
+    pub leader_offset: u32,
+    pub start_offset: u32,
 }
 
 impl WirePlan {
@@ -67,7 +74,14 @@ impl WirePlan {
                 _ => false,
             }
             && self.reserved == [0; 6]
+            && task_offset(self.leader_offset)
+            && task_offset(self.start_offset)
     }
+}
+
+#[inline(always)]
+fn task_offset(offset: u32) -> bool {
+    offset > 0 && offset < 65536 && offset.is_multiple_of(8)
 }
 
 #[derive(Clone, Copy)]
@@ -84,18 +98,34 @@ pub struct RawEvent {
 }
 
 impl RawEvent {
+    /// Events are untrusted input: every field must be consistent with the plan.
     pub fn valid(&self, plan: &WirePlan) -> bool {
+        let len = usize::from(self.len);
+        let returns = plan.mode == RETURN;
         self.version == VERSION
             && self.reserved == 0
             && self.session_id == plan.session_id
             && self.timestamp_ns >= plan.started_ns
             && self.timestamp_ns < plan.deadline_ns
+            // The entry hit was itself inside the session.
+            && (if returns {
+                self.duration_ns <= self.timestamp_ns - plan.started_ns
+            } else {
+                self.duration_ns == 0
+            })
+            && len <= self.data.len()
+            && self.data[len..].iter().all(|b| *b == 0)
             && match self.status {
+                // Only a NUL the helper found before its 256-byte limit is a real terminator.
                 CAPTURED if plan.mode == C_STRING => {
-                    self.len > 0 && self.len <= 256 && self.data[self.len as usize - 1] == 0
+                    (1..=255).contains(&len)
+                        && self.data[len - 1] == 0
+                        && !self.data[..len - 1].contains(&0)
                 }
-                CAPTURED => self.len == u16::from(plan.width),
-                READ_FAILED | UNMATCHED | TRUNCATED => self.len == 0,
+                CAPTURED => len == usize::from(plan.width),
+                READ_FAILED => len == 0,
+                TRUNCATED => len == 0 && plan.mode == C_STRING,
+                UNMATCHED => len == 0 && returns && self.duration_ns == 0,
                 _ => false,
             }
     }
@@ -106,7 +136,7 @@ unsafe impl aya::Pod for WirePlan {}
 #[cfg(all(feature = "host", target_os = "linux"))]
 unsafe impl aya::Pod for RawEvent {}
 
-const _: () = assert!(core::mem::size_of::<WirePlan>() == 64);
+const _: () = assert!(core::mem::size_of::<WirePlan>() == 80);
 const _: () = assert!(core::mem::size_of::<RawEvent>() == 288);
 
 #[cfg(test)]
@@ -127,6 +157,8 @@ mod tests {
             width: 8,
             mode: SCALAR,
             operand: REGISTER,
+            leader_offset: 8,
+            start_offset: 16,
             ..Default::default()
         };
         assert!(base.valid());
@@ -157,6 +189,18 @@ mod tests {
             WirePlan {
                 operand: MEMORY,
                 argument: 65537,
+                ..base
+            },
+            WirePlan {
+                version: VERSION - 1,
+                ..base
+            },
+            WirePlan {
+                leader_offset: 0,
+                ..base
+            },
+            WirePlan {
+                start_offset: 12,
                 ..base
             },
         ] {

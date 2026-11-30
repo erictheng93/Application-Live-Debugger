@@ -4,6 +4,6 @@ The agent passes a host-authorized plan, pinned executable descriptor, and targe
 
 To compile the deployment object, install Rust nightly 2026-09-28 with `rust-src` and put bpf-linker 0.13.0 on PATH or in the ignored directory `target/ald-tools/`. Run `probe/build-ebpf.sh`. Deploy `probe/target/bpfel-unknown-none/release/ald-ebpf` as an administrator-owned artifact. The host runtime loads the precompiled object.
 
-The host checks the running kernel’s BTF layout for the x86-64 general-purpose registers. Credential monitoring uses one kernel perf descriptor per possible CPU. All possible CPUs must be online at attach time (up to 1024).
+The host checks the running kernel’s BTF layout for the x86-64 general-purpose registers and for `task_struct.group_leader` and `task_struct.start_boottime`. Every BPF hit compares the thread group’s start time with the approved `/proc/PID/stat` starttime, so the agent must run in the initial time namespace. The kernel must be 6.6.35 or later in the 6.6 series, or 6.10 or later. Earlier 6.6 releases and 6.7 to 6.9 apply the uprobe_multi PID filter only to the thread that owns the PID and silently miss other threads. Credential monitoring uses one kprobe on `commit_creds`, which runs on every CPU. The return-mode non-unwinding approval is enforced by the agent, not by `Session::attach`.
 
 Run `probe/check-kernel.sh` to build the backend and execute its acceptance fixture on the isolated x86-64 Linux 6.6 runner. This also needs the root project's pinned Rust toolchain with the `x86_64-unknown-linux-musl` target and Docker.

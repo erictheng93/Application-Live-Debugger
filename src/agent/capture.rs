@@ -147,6 +147,7 @@ pub(super) fn start(job: Capture) -> Result<Live> {
         session_id: job.id,
         pid,
         uid: job.target.approval().uid,
+        start_time_ticks: job.target.approval().start_time_ticks,
         file_offset: spec.file_offset,
         duration_seconds: job.seconds,
         max_events: job.events,

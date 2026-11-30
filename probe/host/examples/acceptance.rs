@@ -8,7 +8,7 @@ mod guest {
         hint::black_box,
         io::{BufRead, BufReader, Write},
         num::ParseIntError,
-        os::unix::process::CommandExt,
+        os::unix::{fs::PermissionsExt, process::CommandExt},
         process::{Command, Stdio},
         time::Duration,
     };
@@ -36,6 +36,17 @@ mod guest {
         entered.send(()).unwrap();
         release.wait();
         black_box(17)
+    }
+
+    extern "C" fn shared_vm_child(_: *mut libc::c_void) -> libc::c_int {
+        black_box(checked_quantity(black_box(5)));
+        0
+    }
+
+    fn reap(pid: libc::pid_t) {
+        let mut status = 0;
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
     }
 
     fn exhaust_return_map() {
@@ -83,8 +94,47 @@ mod guest {
                 println!("{}", checked_recursive(black_box(3)));
                 continue;
             }
-            if line == "change-uid" {
-                std::thread::spawn(|| unsafe {
+            if line == "fork" {
+                // Copy-on-write child: different PID and address space.
+                let pid = unsafe { libc::fork() };
+                if pid == 0 {
+                    black_box(checked_quantity(black_box(5)));
+                    unsafe { libc::_exit(0) };
+                }
+                reap(pid);
+                // Shared address space but a different thread group, which the
+                // kernel's mm-based uprobe_multi filter alone would admit.
+                let mut stack = vec![0u8; 256 * 1024];
+                let top = (stack.as_mut_ptr() as usize + stack.len()) & !15;
+                let pid = unsafe {
+                    libc::clone(
+                        shared_vm_child,
+                        top as *mut libc::c_void,
+                        libc::CLONE_VM | libc::SIGCHLD,
+                        std::ptr::null_mut(),
+                    )
+                };
+                assert!(pid > 0);
+                reap(pid);
+                drop(stack);
+                black_box(checked_quantity(black_box(6)));
+                println!("done");
+                continue;
+            }
+            if let Some(n) = line.strip_prefix("many ") {
+                for i in 0..n.parse::<i64>().unwrap() {
+                    black_box(checked_quantity(black_box(i)));
+                }
+                println!("done");
+                continue;
+            }
+            if let Some(cpu) = line.strip_prefix("change-uid ") {
+                let cpu: usize = cpu.parse().unwrap();
+                std::thread::spawn(move || unsafe {
+                    let mut set: libc::cpu_set_t = std::mem::zeroed();
+                    libc::CPU_SET(cpu, &mut set);
+                    assert_eq!(libc::sched_setaffinity(0, size_of_val(&set), &set), 0);
+                    assert_eq!(libc::sched_getcpu(), cpu as i32);
                     assert_eq!(libc::syscall(libc::SYS_setresuid, -1i64, 1000i64, -1i64), 0);
                     black_box(checked_quantity(7));
                     assert_eq!(libc::syscall(libc::SYS_setresuid, -1i64, 0i64, -1i64), 0);
@@ -143,6 +193,36 @@ mod guest {
             .unwrap()
     }
 
+    fn start_ticks(pid: u32) -> u64 {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        let tail = &stat[stat.rfind(')').unwrap() + 1..];
+        tail.split_whitespace().nth(19).unwrap().parse().unwrap()
+    }
+
+    fn spawn_target(
+        uid: Option<u32>,
+    ) -> (
+        std::process::Child,
+        impl Write,
+        impl Iterator<Item = String>,
+    ) {
+        let mut command = Command::new("/proc/self/exe");
+        command
+            .arg("target")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        if let Some(uid) = uid {
+            command.uid(uid).gid(uid);
+        }
+        let mut target = command.spawn().unwrap();
+        let stdin = target.stdin.take().unwrap();
+        let mut stdout = BufReader::new(target.stdout.take().unwrap())
+            .lines()
+            .map(Result::unwrap);
+        assert_eq!(stdout.next().unwrap(), "ready");
+        (target, stdin, stdout)
+    }
+
     pub fn run() {
         if env::args().nth(1).as_deref() == Some("target") {
             child();
@@ -160,20 +240,13 @@ mod guest {
             }
         }
         let offset = file_offset(checked_quantity as *const () as u64);
-        let mut target = Command::new("/proc/self/exe")
-            .arg("target")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut stdin = target.stdin.take().unwrap();
-        let mut stdout = BufReader::new(target.stdout.take().unwrap()).lines();
-        assert_eq!(stdout.next().unwrap().unwrap(), "ready");
+        let (mut target, mut stdin, mut stdout) = spawn_target(None);
         let exe = File::open(format!("/proc/{}/exe", target.id())).unwrap();
         let base = Plan {
             session_id: 1,
             pid: target.id(),
             uid: unsafe { libc::getuid() },
+            start_time_ticks: start_ticks(target.id()),
             file_offset: offset,
             duration_seconds: 30,
             max_events: 100,
@@ -182,10 +255,13 @@ mod guest {
             operand: Operand::Register(5),
             mode: Mode::Scalar,
         };
-        let mut hit = |v: i64| {
-            writeln!(stdin, "{v}").unwrap();
-            assert_eq!(stdout.next().unwrap().unwrap(), (v * 17 + 3).to_string());
-        };
+        macro_rules! hit {
+            ($v:expr) => {{
+                let v: i64 = $v;
+                writeln!(stdin, "{v}").unwrap();
+                assert_eq!(stdout.next().unwrap(), (v * 17 + 3).to_string());
+            }};
+        }
         let mut single = Session::attach(
             &object,
             &exe,
@@ -196,8 +272,8 @@ mod guest {
             || true,
         )
         .unwrap();
-        hit(42);
-        hit(43);
+        hit!(42);
+        hit!(43);
         single.stop().unwrap();
         assert_eq!(single.counts().unwrap(), (1, 0));
         let event = single.next().unwrap().unwrap();
@@ -216,7 +292,7 @@ mod guest {
         )
         .unwrap();
         for i in [42, 43] {
-            hit(i);
+            hit!(i);
             let event = bits.next().unwrap().unwrap();
             assert_eq!(
                 (event.status, event.len, event.data[0]),
@@ -238,7 +314,7 @@ mod guest {
             )
             .unwrap();
             for i in -50..50 {
-                hit(i);
+                hit!(i);
                 let event = s.next().unwrap().expect("missing synchronous record");
                 assert_eq!(event.status, CAPTURED);
                 let captured = i64::from_le_bytes(event.data[..8].try_into().unwrap());
@@ -249,7 +325,7 @@ mod guest {
                     assert_eq!(captured, i);
                 }
             }
-            hit(90);
+            hit!(90);
             assert!(s.next().unwrap().is_none());
             s.stop().unwrap();
             assert_eq!(s.counts().unwrap(), (100, 0));
@@ -266,7 +342,7 @@ mod guest {
         )
         .unwrap();
         std::thread::sleep(Duration::from_millis(1100));
-        hit(6);
+        hit!(6);
         assert!(s.next().unwrap().is_none());
         assert_eq!(s.counts().unwrap(), (0, 0));
         s.detach().unwrap();
@@ -284,12 +360,13 @@ mod guest {
         for (input, status) in [
             ("ready".to_owned(), CAPTURED),
             ("X".repeat(254), CAPTURED),
-            ("X".repeat(255), CAPTURED),
+            // The helper's limit NUL makes exactly 255 bytes indistinguishable from longer.
+            ("X".repeat(255), TRUNCATED),
             ("X".repeat(256), TRUNCATED),
             ("null".to_owned(), READ_FAILED),
         ] {
             writeln!(stdin, "cstr {input}").unwrap();
-            assert_eq!(stdout.next().unwrap().unwrap(), "done");
+            assert_eq!(stdout.next().unwrap(), "done");
             let event = s.next().unwrap().unwrap();
             assert_eq!(event.status, status);
             if status == CAPTURED {
@@ -297,12 +374,13 @@ mod guest {
                 assert_eq!(event.data[usize::from(event.len) - 1], 0);
             } else {
                 assert_eq!(event.len, 0);
+                assert!(event.data.iter().all(|b| *b == 0), "partial target bytes");
             }
         }
         s.detach().unwrap();
         let mut s = Session::attach(&object, &exe, base, || true).unwrap();
         writeln!(stdin, "burst").unwrap();
-        assert_eq!(stdout.next().unwrap().unwrap(), "done");
+        assert_eq!(stdout.next().unwrap(), "done");
         s.stop().unwrap();
         let (attempted, dropped) = s.counts().unwrap();
         let mut captured = 0;
@@ -327,7 +405,7 @@ mod guest {
         )
         .unwrap();
         writeln!(stdin, "recursion").unwrap();
-        assert_eq!(stdout.next().unwrap().unwrap(), "7");
+        assert_eq!(stdout.next().unwrap(), "7");
         for _ in 0..3 {
             assert_eq!(
                 recursive.next().unwrap().unwrap().status,
@@ -351,17 +429,163 @@ mod guest {
         )
         .unwrap();
         writeln!(stdin, "map-full").unwrap();
-        assert_eq!(stdout.next().unwrap().unwrap(), "done");
+        assert_eq!(stdout.next().unwrap(), "done");
         assert_eq!(full.next().unwrap().unwrap().status, ald_probe::UNMATCHED);
         full.detach().unwrap();
         println!("Recursive inner returns and full correlation map explicitly marked unmatched");
-        let mut changed = Session::attach(&object, &exe, base, || true).unwrap();
-        writeln!(stdin, "change-uid").unwrap();
-        assert_eq!(stdout.next().unwrap().unwrap(), "done");
-        assert!(changed.revoked().unwrap());
-        assert!(changed.next().unwrap().is_none());
-        changed.detach().unwrap();
-        println!("Cross-thread effective UID transition permanently revoked capture");
+        let cpus = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) } as usize;
+        for cpu in 0..cpus {
+            let mut changed = Session::attach(&object, &exe, base, || true).unwrap();
+            writeln!(stdin, "change-uid {cpu}").unwrap();
+            assert_eq!(stdout.next().unwrap(), "done");
+            assert!(changed.revoked().unwrap(), "credential change on CPU {cpu}");
+            assert!(changed.next().unwrap().is_none());
+            changed.detach().unwrap();
+        }
+        println!("Cross-thread effective UID transition revoked capture on each of {cpus} CPUs");
+        let mut wrap = Session::attach(
+            &object,
+            &exe,
+            Plan {
+                operand: Operand::RegisterValue {
+                    register: 5,
+                    displacement: -100,
+                },
+                ..base
+            },
+            || true,
+        )
+        .unwrap();
+        for v in [42, 150] {
+            hit!(v);
+            let event = wrap.next().unwrap().unwrap();
+            assert_eq!(event.status, CAPTURED);
+            assert_eq!(
+                i64::from_le_bytes(event.data[..8].try_into().unwrap()),
+                v - 100
+            );
+        }
+        wrap.detach().unwrap();
+        println!("Register value arithmetic wraps modulo 2^64 like DWARF");
+        let mut stale = Session::attach(
+            &object,
+            &exe,
+            Plan {
+                start_time_ticks: base.start_time_ticks + 1,
+                ..base
+            },
+            || true,
+        )
+        .unwrap();
+        hit!(8);
+        stale.stop().unwrap();
+        assert!(stale.next().unwrap().is_none());
+        assert_eq!(stale.counts().unwrap(), (0, 0));
+        drop(stale);
+        let mut s = Session::attach(&object, &exe, base, || true).unwrap();
+        writeln!(stdin, "fork").unwrap();
+        assert_eq!(stdout.next().unwrap(), "done");
+        s.stop().unwrap();
+        let event = s.next().unwrap().unwrap();
+        assert_eq!(i64::from_le_bytes(event.data[..8].try_into().unwrap()), 6);
+        assert!(
+            s.next().unwrap().is_none(),
+            "forked or CLONE_VM child captured"
+        );
+        drop(s);
+        println!("Other incarnation, forked child and shared-VM child were not captured");
+        let mut both = [
+            Session::attach(&object, &exe, base, || true).unwrap(),
+            Session::attach(
+                &object,
+                &exe,
+                Plan {
+                    session_id: 2,
+                    mode: Mode::Return,
+                    operand: Operand::Register(0),
+                    ..base
+                },
+                || true,
+            )
+            .unwrap(),
+        ];
+        for v in [11, -12, 13] {
+            hit!(v);
+            let [entry, ret] = both.each_mut().map(|s| s.next().unwrap().unwrap());
+            assert_eq!((entry.session_id, ret.session_id), (1, 2));
+            assert_eq!(i64::from_le_bytes(entry.data[..8].try_into().unwrap()), v);
+            assert_eq!(
+                i64::from_le_bytes(ret.data[..8].try_into().unwrap()),
+                v * 17 + 3
+            );
+        }
+        for s in both {
+            s.detach().unwrap();
+        }
+        println!("Two concurrent sessions on one target kept separate correct streams");
+        let mut sampled = Session::attach(
+            &object,
+            &exe,
+            Plan {
+                sample_percent: 1,
+                ..base
+            },
+            || true,
+        )
+        .unwrap();
+        writeln!(stdin, "many 3000").unwrap();
+        assert_eq!(stdout.next().unwrap(), "done");
+        sampled.stop().unwrap();
+        let (attempted, dropped) = sampled.counts().unwrap();
+        let mut seen = 0;
+        while let Some(event) = sampled.next().unwrap() {
+            assert_eq!(event.status, CAPTURED);
+            seen += 1;
+        }
+        // Binomial(3000, 0.01): mean 30, standard deviation 5.4.
+        assert!((10..=55).contains(&seen), "{seen} sampled hits");
+        assert_eq!((attempted, dropped), (seen, 0));
+        drop(sampled);
+        println!("1% sampling captured {seen} of 3000 calls");
+        // An unrelated non-root process mapping the same ELF inode.
+        fs::set_permissions(".", fs::Permissions::from_mode(0o755)).unwrap();
+        let (mut other, mut other_in, mut other_out) = spawn_target(Some(1000));
+        let mut other_hit = |v: i64| {
+            writeln!(other_in, "{v}").unwrap();
+            assert_eq!(other_out.next().unwrap(), (v * 17 + 3).to_string());
+        };
+        let mut s = Session::attach(&object, &exe, base, || true).unwrap();
+        other_hit(21);
+        hit!(22);
+        s.stop().unwrap();
+        assert_eq!(
+            i64::from_le_bytes(s.next().unwrap().unwrap().data[..8].try_into().unwrap()),
+            22
+        );
+        assert!(s.next().unwrap().is_none(), "unrelated process captured");
+        drop(s);
+        let other_exe = File::open(format!("/proc/{}/exe", other.id())).unwrap();
+        let other_plan = Plan {
+            pid: other.id(),
+            uid: 1000,
+            start_time_ticks: start_ticks(other.id()),
+            ..base
+        };
+        for (uid, expected) in [(1000, Some(23)), (0, None)] {
+            let mut s =
+                Session::attach(&object, &other_exe, Plan { uid, ..other_plan }, || true).unwrap();
+            other_hit(23);
+            s.stop().unwrap();
+            let event = s.next().unwrap();
+            assert_eq!(
+                event.map(|e| i64::from_le_bytes(e.data[..8].try_into().unwrap())),
+                expected
+            );
+            assert!(s.next().unwrap().is_none());
+        }
+        drop(other_in);
+        assert!(other.wait().unwrap().success());
+        println!("Non-root target captured; same-ELF process and wrong UID were not");
         println!("C string boundaries and concurrent ring pressure verified");
 
         let open_fds = || fs::read_dir("/proc/self/fd").unwrap().count();
@@ -380,9 +604,9 @@ mod guest {
         println!("100 attach/detach cycles retained zero extra links, maps, programs or FDs");
         let mut s = Session::attach(&object, &exe, base, || true).unwrap();
         writeln!(stdin, "exec").unwrap();
-        assert_eq!(stdout.next().unwrap().unwrap(), "ready");
+        assert_eq!(stdout.next().unwrap(), "ready");
         writeln!(stdin, "10").unwrap();
-        assert_eq!(stdout.next().unwrap().unwrap(), "173");
+        assert_eq!(stdout.next().unwrap(), "173");
         assert!(s.revoked().unwrap());
         assert!(s.next().unwrap().is_none());
         s.detach().unwrap();

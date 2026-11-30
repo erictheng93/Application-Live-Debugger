@@ -7,8 +7,9 @@ use ald_probe_wire::*;
 use aya_ebpf::{
     bindings::pt_regs,
     helpers::{
-        bpf_get_current_pid_tgid, bpf_get_current_uid_gid, bpf_get_prandom_u32, bpf_ktime_get_ns,
-        bpf_probe_read_kernel, bpf_probe_read_user, bpf_probe_read_user_str_bytes,
+        bpf_get_current_pid_tgid, bpf_get_current_task, bpf_get_current_uid_gid,
+        bpf_get_prandom_u32, bpf_ktime_get_ns, bpf_probe_read_kernel, bpf_probe_read_user,
+        bpf_probe_read_user_str_bytes,
     },
     macros::{kprobe, map, raw_tracepoint, uprobe, uretprobe},
     maps::{Array, HashMap, Queue, RingBuf},
@@ -61,10 +62,28 @@ fn allowed(plan: &WirePlan, now: u64, thread: u64) -> bool {
     plan.valid()
         && plan.pid == (thread >> 32) as u32
         && plan.uid == bpf_get_current_uid_gid() as u32
+        && same_incarnation(plan)
         && now >= plan.started_ns
         && now < plan.deadline_ns
         && ENABLED.get(0) == Some(&1)
         && REVOKED.get(0) == Some(&0)
+}
+
+// A reused PID is a different thread group with a different start time.
+#[inline(always)]
+fn same_incarnation(plan: &WirePlan) -> bool {
+    let task = unsafe { bpf_get_current_task() };
+    let Ok(leader) = (unsafe {
+        bpf_probe_read_kernel((task.wrapping_add(plan.leader_offset.into())) as *const u64)
+    }) else {
+        return false;
+    };
+    let Ok(start) = (unsafe {
+        bpf_probe_read_kernel((leader.wrapping_add(plan.start_offset.into())) as *const u64)
+    }) else {
+        return false;
+    };
+    start / NS_PER_TICK == plan.start_ticks
 }
 
 #[inline(always)]
@@ -112,10 +131,11 @@ fn scalar(plan: &WirePlan, regs: *const pt_regs) -> Option<u64> {
     if plan.operand == REGISTER_BIT {
         return Some(reg & 1);
     }
-    let address = reg.checked_add_signed(plan.argument as i64)?;
+    // DWARF value arithmetic is modulo 2^64; only a dereferenced address must not wrap.
     if plan.operand == REGISTER_VALUE {
-        return Some(address);
+        return Some(reg.wrapping_add(plan.argument));
     }
+    let address = reg.checked_add_signed(plan.argument as i64)?;
     if plan.operand != MEMORY || !can_read(plan) {
         return None;
     }
@@ -147,25 +167,14 @@ fn c_string(plan: &WirePlan, regs: *const pt_regs, data: &mut [u8; 256]) -> Opti
     if !can_read(plan) {
         return None;
     }
-    // The string helper may synthesize its final NUL. Use only the guaranteed
-    // prefix, then examine the final two authorized bytes individually if needed.
-    let prefix =
-        unsafe { bpf_probe_read_user_str_bytes(ptr as *const u8, &mut data[..255]) }.ok()?;
-    if prefix.len() < 254 {
-        return Some((CAPTURED, prefix.len() as u16 + 1));
+    // One helper call. The helper writes a NUL at index 255 when it reaches its limit,
+    // so a 255-byte result cannot be told apart from a longer string: report it truncated.
+    let text = unsafe { bpf_probe_read_user_str_bytes(ptr as *const u8, data) }.ok()?;
+    if text.len() < 255 {
+        Some((CAPTURED, text.len() as u16 + 1))
+    } else {
+        Some((TRUNCATED, 0))
     }
-    for i in [254, 255] {
-        if !can_read(plan) {
-            return None;
-        }
-        let byte =
-            unsafe { bpf_probe_read_user::<u8>(ptr.checked_add(i as u64)? as *const u8) }.ok()?;
-        data[i] = byte;
-        if byte == 0 {
-            return Some((CAPTURED, i as u16 + 1));
-        }
-    }
-    Some((TRUNCATED, 0))
 }
 
 #[inline(always)]
@@ -195,9 +204,8 @@ fn emit(plan: &WirePlan, regs: *const pt_regs, duration: Option<u64>, now: u64) 
     // The monotonic clock here bounds when the first capture read may start.
     let before_read = unsafe { bpf_ktime_get_ns() };
     if before_read >= plan.deadline_ns || REVOKED.get(0) != Some(&0) {
+        // Expiry or revocation ends the session; it is not ring data loss.
         slot.discard(0);
-        unsafe { atomic_xadd::<_, _, { AtomicOrdering::Relaxed }>(drops, 1u64) };
-        unsafe { atomic_xadd::<_, _, { AtomicOrdering::Relaxed }>(completed, 1u64) };
         return None;
     }
     event.timestamp_ns = before_read;
@@ -220,6 +228,11 @@ fn emit(plan: &WirePlan, regs: *const pt_regs, duration: Option<u64>, now: u64) 
         event.data[..8].copy_from_slice(&bits.to_le_bytes());
         event.len = u16::from(plan.width);
         event.status = CAPTURED;
+    }
+    if event.status != CAPTURED {
+        // Failed or truncated reads must not carry partial target bytes.
+        event.len = 0;
+        event.data = [0; 256];
     }
     slot.submit(0);
     unsafe { atomic_xadd::<_, _, { AtomicOrdering::Relaxed }>(completed, 1u64) };

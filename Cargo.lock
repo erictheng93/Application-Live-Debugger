@@ -17,7 +17,6 @@ version = "0.1.0"
 dependencies = [
  "ald-probe-wire",
  "aya",
- "aya-obj",
  "btfparse",
  "libc",
 ]
