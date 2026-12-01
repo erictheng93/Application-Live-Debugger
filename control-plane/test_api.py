@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Actual HTTP service, SQLite, RSA JWT and SSE; deterministic agent Unix socket.
-Optional arguments run a browser command against the same local service.
+Use --approvals-only for the Phase 3 FR-304 HTTP review. Other arguments run a browser command.
 On Linux pass ALD_TEST_ELF and ALD_TEST_ARTIFACT_TOOL to exercise real ELF upload.
 """
 import base64
@@ -56,9 +56,9 @@ class Agent(socketserver.StreamRequestHandler):
         message = json.loads(self.rfile.read(struct.unpack(">I", self.rfile.read(4))[0]))
         cmd = message["command"]
         op, a = cmd["operation"], cmd["arguments"]
-        if op == "resolve" and self.server.pause_resolve.is_set():
-            self.server.resolve_started.set()
-            assert self.server.release_resolve.wait(timeout=10)
+        if op == self.server.paused_operation:
+            self.server.operation_started.set()
+            assert self.server.release_operation.wait(timeout=10)
         with self.server.lock:
             result = self.dispatch(op, a)
         reply = json.dumps({"version": 1, "response": {"status": "ok", "result": result}}).encode()
@@ -166,7 +166,8 @@ def run(tmp, *, approvals=False):
     ident = dict(application_id=APP,pid=47,boot_id="boot-1",start_time_ticks=200,**artifact)
     agent = socketserver.ThreadingUnixStreamServer(str(tmp/"agent.sock"),Agent)
     agent.sessions, agent.identity, agent.lock = {}, ident, threading.Lock()
-    agent.pause_resolve, agent.resolve_started, agent.release_resolve = (threading.Event() for _ in range(3))
+    agent.paused_operation = None
+    agent.operation_started, agent.release_operation = threading.Event(), threading.Event()
     # Exercise the production sanitizer with actual private bytes and a public
     # positive control. The Unix-socket fixture transports its serialized results.
     agent.text_results = [json.loads(subprocess.check_output(
@@ -284,6 +285,12 @@ def run(tmp, *, approvals=False):
             approved = request(review,admin,"POST",FIELD)
             assert approved["plan"]["target"] == ident
             assert approved["plan"]["role"] == "operator"
+            canonical = json.dumps(approved["plan"], sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
+            assert hashlib.sha256(canonical).hexdigest() == approved["sha256"]
+            replacement = request(review,admin,"POST",TEXT)
+            assert approved["sha256"] != replacement["sha256"]
+            request("/sessions",peer,"POST",FIELD,403)
+            assert request(review,admin,"POST",FIELD)["sha256"] == approved["sha256"]
             for change in (dict(max_events=2), dict(duration_seconds=1), dict(variable="other")):
                 request("/sessions",peer,"POST",dict(FIELD,**change),403)
             assert not agent.sessions
@@ -300,7 +307,20 @@ def run(tmp, *, approvals=False):
             audit = request("/audit",admin)
             for action in ("approve","consume_approval","attach"):
                 assert any(r["action"] == action and approved["sha256"] in r["details"].values() for r in audit), action
-            print("FR-304 HTTP approval: independent identities, expiry, plan binding, one concurrent attach, audit passed")
+            # A pending target check must not delay revocation or issue an approval afterwards.
+            request(review,admin,"POST",TEXT)
+            agent.paused_operation = "register"
+            with ThreadPoolExecutor(1) as pool:
+                pending = pool.submit(request,review,admin,"POST",FIELD,403)
+                try:
+                    assert agent.operation_started.wait(2)
+                    assert request("/actors/"+ADMIN,admin,"DELETE")["revoked"]
+                finally:
+                    agent.release_operation.set()
+                assert pending.result() == {"error":"unauthorized"}
+            request("/sessions",peer,"POST",TEXT,403)
+            assert len(agent.sessions) == 1
+            print("Phase 3 FR-304 HTTP: roles, plan digest, expiry, replacement, one concurrent attach, audit and reviewer revocation passed")
             return
         assert request("/source/orders",peer)["source"]==SOURCE
         (tmp/"source.rs").write_text(CANARY)
@@ -372,14 +392,14 @@ def run(tmp, *, approvals=False):
             for _ in active["events"]:
                 while stream.readline().strip():
                     pass
-            agent.pause_resolve.set()
+            agent.paused_operation = "resolve"
             resolving=pool.submit(request,"/probes/resolve",viewer,"POST",FIELD)
-            assert agent.resolve_started.wait(2)
+            assert agent.operation_started.wait(2)
             try:
                 result=request("/actors/casey",admin,"DELETE")
                 assert stream.read() == b""
             finally:
-                agent.release_resolve.set()
+                agent.release_operation.set()
             assert resolving.result()["status"] == "available"
         assert result=={"revoked":True,"detach_pending":0}
         with sqlite3.connect(tmp/"db") as db:
@@ -428,7 +448,8 @@ def run(tmp, *, approvals=False):
 
 
 if __name__=="__main__":
-    with tempfile.TemporaryDirectory() as tmp:
-        run(Path(tmp))
+    if sys.argv[1:] != ["--approvals-only"]:
+        with tempfile.TemporaryDirectory() as tmp:
+            run(Path(tmp))
     with tempfile.TemporaryDirectory() as tmp:
         run(Path(tmp), approvals=True)

@@ -64,14 +64,30 @@ ALD_TEST_ARTIFACT_TOOL="$PWD/target/release/ald-artifact" \
 
 HTTP 測試使用暫時 RSA 金鑰、SQLite 和模擬 agent socket；可選 Linux 模式實際上傳有效與畸形 ELF。透過 `ALD_E2E_TRACE` 指定封存輸出，追加 `node --test dashboard/integration.cjs` 可執行瀏覽器整合測試。
 
-## Phase 3：控制面逐次雙人審批（FR-304）
-
-在需要審批的 application 設定 `"approval_reviewer": "reviewer-subject"`。此 subject 須具備該 application 的 admin 權限。審批人以自己的 JWT 呼叫 `POST /api/v1/approvals/{actor}`，其中 actor 為實際操作人的 JWT subject，body 與建立 session 的 Inspect 要求相同。操作人再以自己的 JWT 對 `POST /api/v1/sessions` 送出相同計畫。自我審批會收到 HTTP 403。
-
-回覆包含正規化計畫、SHA-256 與到期時間。摘要綁定雙方身分、操作角色、應用、程序、build、source revision、欄位、位置、TTL 與事件上限。每個操作人與應用組合只能保有一份待用核准，新核准會取代舊核准。有效期為 60 秒，並受審批人的 JWT 到期時間限制。掛載前以 SQLite 交易一次性消耗核准，留下摘要與操作者稽核紀錄；即使 agent 掛載失敗也需要重新審批。服務重啟時清除待用核准。
-
-目前雙人審批適用於此控制面的動態 session。部署時應把 agent 的 socket 授權給專用服務帳號，直接 CLI/MCP 的本機政策仍由 agent 管理。敏感欄位的既有拒絕規則持續生效。以 `python3 control-plane/test_api.py` 可重跑獨立身分、到期、計畫修改、併發重送與稽核測試。
+## 稽核查詢與 SSE
 
 稽核查詢先依管理員的應用範圍及 actor、target、since、until 篩選，再依寫入順序由新到舊傳回。每筆有整數 `id`，`limit` 預設及上限均為 1000，最小為 1。下一頁帶 `before=<上一頁最後一筆 id>`，沿用原本的篩選條件；空陣列表示已讀完。撤銷後的已驗證 actor 嘗試存取也會計入每分鐘的拒絕摘要。
 
 同時最多處理兩個唯讀 resolve；這類查詢獨立於撤銷與掛載用的鎖。viewer 的 resolve 回應只提供可用性、型別、變數及位置。連線連續 10 秒無法寫入 socket 時會中止並釋放 SSE 名額。HTTP 測試會將私密字串及已核准的公開字串送入正式 agent 字串脫敏函式，再透過測試 socket 傳送其輸出，核對 SSE、SQLite、稽核、服務日誌及 OTLP。此測試的輸入邊界是脫敏函式；核心擷取另由 Linux 測試覆蓋。
+
+
+## Phase 3 FR-304 人工審批（待獨立稽核）
+
+本分支保留 `POST /api/v1/approvals/{actor}` 作為 Phase 3 的動態 HTTP 診斷功能。Phase 2 功能驗收排除此路由。FR-304 的高風險腳本審批與敏感名稱例外仍待實作。部署此 HTTP 流程時，應將 agent socket 限於專用服務帳號。直接存取 CLI／MCP 仍依 agent 的本機政策授權。
+
+| 步驟 | 可核對的行為 |
+| --- | --- |
+| 設定 | application 設定選填的 `approval_reviewer`。啟用後，該應用的每次 HTTP 動態掛載均須一份核准；未設定時沿用原掛載授權。啟動時檢查指定 reviewer 具有該應用的 admin 權限。`approver` 為設定檔內的核准來源標籤，實際審批人以 JWT subject 識別。 |
+| 核准 | 指定 reviewer 用自己的 JWT 向 `POST /api/v1/approvals/{actor}` 提交與建立 session 相同的 Inspect JSON。`actor` 必須是另一個有該應用權限的 operator 或 admin。系統核對已登錄的符號、agent 目前的程序及 build 身分。成功回覆 `plan`、`sha256` 與 Unix 秒數 `expires_at`。 |
+| 計畫綁定 | 計畫含協定版本、模式、雙方身分、操作角色、應用、PID、boot ID、程序起始 ticks、Build ID、執行檔 SHA-256、來源 revision 與摘要、欄位位置、擷取 TTL 和事件上限。省略 TTL 或事件上限時使用 15 秒及 100 筆。每個操作人與應用只留最新一份核准，有效期最多 60 秒，並受 reviewer 的 JWT 到期時間限制。 |
+| 消耗 | 操作人用自己的 JWT 向 `POST /api/v1/sessions` 送出原計畫。控制面重算摘要，檢查效期與雙方撤銷狀態，以同一 SQLite 交易刪除核准並登錄 `consume_approval`。併行重送最多取得一次掛載；消耗後若 agent 拒絕掛載，重試須重新核准。服務重啟會清除待用核准。 |
+| 稽核 | `approve` 紀錄含 reviewer、計畫、摘要及到期時間；`consume_approval` 與成功的 `attach` 紀錄可依計畫摘要串接。撤銷 reviewer 會阻止尚待用的核准。已建立的 session 按操作者的撤銷、取消及 TTL 規則終止。 |
+
+從專案根目錄執行下列指令，可獨立複核此路由。測試啟動實際 HTTP 控制面、SQLite 與簽章 JWT，透過 Unix socket 上的測試 agent 核對掛載次數，涵蓋自我核准拒絕、效期、計畫摘要、取代、並行重送、稽核及撤銷。服務須以非 root 身分執行。預設測試預先登錄 fixture 的符號；Linux 的實際 ELF 上傳可沿用上方的環境設定。
+
+```sh
+cargo build --locked --manifest-path control-plane/Cargo.toml
+python3 control-plane/test_api.py --approvals-only
+```
+
+[核准與掛載實作](src/main.rs) · [SQLite 核准交易](src/store.rs) · [HTTP 測試](test_api.py)

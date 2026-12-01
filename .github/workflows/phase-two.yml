@@ -54,6 +54,7 @@ jobs:
           tests/phase2/builtins.sh | tee target/phase2/builtins.log
           tests/phase2/web-run.sh | tee target/phase2/web-live.log
           python3 tests/phase2/web_truth.py target/phase2/web-live.log target/phase2/kernel-truth
+          python3 tests/phase2/negative_replay.py target/phase2/kernel-truth/agent-observations.jsonl.gz | tee target/phase2/negative-replay.log
           tests/phase2/control_live.sh | tee target/phase2/control-live.log
       - name: Run browser and authorization tests
         run: |

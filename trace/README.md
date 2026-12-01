@@ -35,6 +35,8 @@ ald cancel SESSION_ID
 
 每個 marker 僅提供一個 u64，由核心沿用既有預編譯 Aya 入口探針擷取。Agent 解碼 request ID、耗時與狀態，量測欄達編碼上限時標記 `possibly_saturated`。取樣、TTL、事件與程序配額、緊急停用及卸載由同一 agent 強制執行。測試 fixture 的聚合與請求追蹤使用合成 context ID，HTTP/SQL 欄位均由應用程式提供。
 
-Fixture 的 24 位元 context 配置至 16,777,215 後回覆 HTTP 503。另有 1 至 251 的循環測試標籤 `workload_tag`，讓驗收程式可用客戶端請求序號核對事件歸屬。遇到未定義的 marker 值，agent 只計入該筆 `not_captured.invalid_marker`，後續事件繼續擷取。
+Marker 的高 32 位元為目標程序配置的 request ID，低 32 位元為量測值。0 表示 unknown。應用須在同一程序生命週期內配置唯一的非零 ID，跨 session 延續同一計數器。Fixture 從 1 配置至 4,294,967,295，耗盡後回覆 HTTP 503。程序重新啟動後，封存與查詢應依 application、boot ID、PID、程序開始時間及 build 身分分開。已封存的舊格式仍可重播。宣告舊版 24 位元 request 與測試標籤的 ELF 會回覆 `version_mismatch`。無效 marker 值只計入該筆 `not_captured.invalid_marker`，後續事件繼續擷取。
 
-偵錯器功能稽核使用 `tests/phase2/web-run.sh`，再以 `python3 tests/phase2/web_truth.py SERIAL_LOG OUTPUT_DIR` 從 agent 事件匯出 Dashboard 封存與比對結果。匯出的 span ID 由 session ID 與該批 workload tag 組成；客戶端回執另存於原始觀測檔。上方 workload.py 只驗證應用 fixture。
+`tests/phase2/web-run.sh` 以 TLS／HTTP/2 執行偵錯器功能稽核。只有啟用驗收批次功能且要求證據的請求，才會在回執附上每次 marker 呼叫前後的 Linux `CLOCK_MONOTONIC` 時間與耗時。各請求的 marker 可同時執行；回執收集器在 marker 返回後才記錄該請求的資料。比對器以 eBPF 事件時間與解碼耗時尋找唯一對應的回執，再檢查 request ID、狀態碼、指紋及 Future 階段。候選不唯一會使驗證失敗。
+
+執行 `python3 tests/phase2/web_truth.py SERIAL_LOG OUTPUT_DIR` 可重播比對並從 agent 事件匯出 Dashboard 封存。每個驗收 session 中，一個已知 request 只會有一個對應該探針的 span。匯出的 span ID 由 session ID 和該 request 的第一個事件序位組成；unknown 事件各自獨立。客戶端回執另存於原始觀測檔。上方 workload.py 只驗證應用 fixture。

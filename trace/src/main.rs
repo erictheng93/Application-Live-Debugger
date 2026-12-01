@@ -14,7 +14,7 @@ use std::{
     os::unix::fs::OpenOptionsExt,
     pin::Pin,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU32, AtomicU64, Ordering},
         mpsc,
     },
@@ -54,7 +54,13 @@ impl Statement {
         }
     }
 }
-static NEXT_REQUEST: AtomicU32 = AtomicU32::new(1);
+// Store the last assigned ID; exhaustion stays permanent for this process.
+static LAST_REQUEST: AtomicU32 = AtomicU32::new(0);
+fn allocate_request(last: &AtomicU32) -> Option<u32> {
+    last.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
+        .ok()
+        .map(|v| v + 1)
+}
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone)]
@@ -66,10 +72,32 @@ struct App {
     active: Arc<AtomicU64>,
     peak: Arc<AtomicU64>,
     batch: Option<Arc<tokio::sync::Barrier>>,
+    proof: Option<Arc<Mutex<Vec<MarkerWindow>>>>,
 }
 
 mod markers;
 use markers::{ald_future_terminal_v1, ald_future_v1, ald_http_v1, ald_sql_v1, ald_sync_v1};
+
+#[derive(Serialize)]
+struct MarkerWindow {
+    probe: &'static str,
+    elapsed_us: u64,
+    before_ns: u64,
+    after_ns: u64,
+}
+
+fn monotonic_ns() -> u64 {
+    // On Linux this has the same epoch and suspend semantics as bpf_ktime_get_ns.
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    assert_eq!(
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) },
+        0
+    );
+    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+}
 
 struct Span {
     app: App,
@@ -78,11 +106,10 @@ struct Span {
     operation: &'static str,
     start: Instant,
     closed: bool,
-    workload_tag: u8,
     statement: Option<Statement>,
 }
 impl Span {
-    fn new(app: &App, id: Option<u32>, workload_tag: u8, operation: &'static str) -> Self {
+    fn new(app: &App, id: Option<u32>, operation: &'static str) -> Self {
         let span = Self {
             app: app.clone(),
             id,
@@ -90,28 +117,56 @@ impl Span {
             operation,
             start: Instant::now(),
             closed: false,
-            workload_tag,
             statement: None,
         };
         span.emit("start", None);
         span
     }
+    fn marker(&self, probe: &'static str, elapsed_us: u64, f: extern "C" fn(u64), word: u64) {
+        let Some(proof) = &self.app.proof else {
+            f(word);
+            return;
+        };
+        let before_ns = monotonic_ns();
+        f(word);
+        let after_ns = monotonic_ns();
+        // Receipt storage is per request, and the call itself is never locked.
+        let mut windows = proof.lock().unwrap();
+        if windows.len() <= 128 {
+            windows.push(MarkerWindow {
+                probe,
+                elapsed_us,
+                before_ns,
+                after_ns,
+            });
+        }
+    }
     fn emit(&self, phase: &'static str, status: Option<u16>) {
         let elapsed_us = self.start.elapsed().as_micros().min(u64::MAX as u128) as u64;
-        // The top byte is an independent bounded fixture sequence tag. HTTP has
-        // 10 status bits and 22 latency bits. All durations saturate.
-        let prefix = (u64::from(self.workload_tag) << 56) | (u64::from(self.id.unwrap_or(0)) << 32);
+        let prefix = u64::from(self.id.unwrap_or(0)) << 32;
         let us = elapsed_us.min(u32::MAX.into());
         match (self.operation, phase) {
             ("http", "end") => {
-                ald_http_v1(prefix | u64::from(status.unwrap_or(0)) << 22 | us.min(0x3fffff))
+                let us = us.min(0x3fffff);
+                self.marker(
+                    "http",
+                    us,
+                    ald_http_v1,
+                    prefix | u64::from(status.unwrap_or(0)) << 22 | us,
+                );
             }
             ("sql", "end") => {
                 if let Some(statement) = self.statement {
-                    ald_sql_v1(prefix | (statement as u64) << 30 | us.min(0x3fffffff));
+                    let us = us.min(0x3fffffff);
+                    self.marker(
+                        "sql",
+                        us,
+                        ald_sql_v1,
+                        prefix | (statement as u64) << 30 | us,
+                    );
                 }
             }
-            ("sync", "end") => ald_sync_v1(prefix | us),
+            ("sync", "end") => self.marker("sync", us, ald_sync_v1, prefix | us),
             ("future", phase) => {
                 let code = match phase {
                     "start" => 1,
@@ -120,10 +175,11 @@ impl Span {
                     "cancel" => 4,
                     _ => return,
                 };
-                let word = prefix | code << 29 | us.min(0x1fffffff);
-                ald_future_v1(word);
+                let us = us.min(0x1fffffff);
+                let word = prefix | code << 29 | us;
+                self.marker("future", us, ald_future_v1, word);
                 if code >= 3 {
-                    ald_future_terminal_v1(word);
+                    self.marker("future_terminal", us, ald_future_terminal_v1, word);
                 }
             }
             _ => {}
@@ -173,17 +229,17 @@ impl<F: Future> Future for Observed<F> {
 }
 
 async fn request(
-    State(app): State<App>,
+    State(mut app): State<App>,
     Path((sequence, mode)): Path<(u32, String)>,
     headers: HeaderMap,
-) -> (StatusCode, axum::Json<Vec<u64>>) {
+) -> (StatusCode, axum::Json<serde_json::Value>) {
     if sequence == 0
         || !matches!(
             mode.as_str(),
             "ok" | "slow" | "sync_slow" | "error" | "cancel" | "unknown"
         )
     {
-        return (StatusCode::BAD_REQUEST, axum::Json(vec![]));
+        return (StatusCode::BAD_REQUEST, axum::Json(serde_json::json!([])));
     }
     struct Active<'a>(&'a AtomicU64);
     impl Drop for Active<'_> {
@@ -199,15 +255,18 @@ async fn request(
     {
         barrier.wait().await;
     }
-    let Ok(context) = NEXT_REQUEST.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-        (v <= 0x00ff_ffff).then(|| v + 1)
-    }) else {
-        return (StatusCode::SERVICE_UNAVAILABLE, axum::Json(vec![]));
+    let Some(context) = allocate_request(&LAST_REQUEST) else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            axum::Json(serde_json::json!([])),
+        );
     };
-    let workload_tag = (sequence % 251 + 1) as u8;
+    if app.batch.is_some() && headers.get("x-ald-proof").is_some_and(|v| v == "1") {
+        app.proof = Some(Default::default());
+    }
     let id = (mode != "unknown").then_some(context);
-    let mut http = Span::new(&app, id, workload_tag, "http");
-    let mut sync = Span::new(&app, id, workload_tag, "sync");
+    let mut http = Span::new(&app, id, "http");
+    let mut sync = Span::new(&app, id, "sync");
     if mode == "sync_slow" {
         std::thread::sleep(Duration::from_millis(8));
     }
@@ -220,13 +279,13 @@ async fn request(
     let db = app.clone();
     let cancel = mode == "cancel";
     let slow = mode == "slow";
-    let span = Span::new(&app, id, workload_tag, "future");
+    let span = Span::new(&app, id, "future");
     let future_id = span.span;
     let (started, waiting) = tokio::sync::oneshot::channel();
     let task = app.database_worker.spawn(Observed {
         span,
         inner: Box::pin(async move {
-            let mut sql = Span::new(&db, id, workload_tag, "sql");
+            let mut sql = Span::new(&db, id, "sql");
             let _ = started.send(sql.span);
             if cancel {
                 std::future::pending::<()>().await;
@@ -267,16 +326,20 @@ async fn request(
         StatusCode::OK
     };
     http.finish("end", Some(status.as_u16()));
-    (
-        status,
-        axum::Json(vec![
-            u64::from(context),
-            http.span,
-            sync.span,
-            future_id,
-            sql_id,
-        ]),
-    )
+    let ids = [u64::from(context), http.span, sync.span, future_id, sql_id];
+    let receipt = if let Some(proof) = &app.proof {
+        let windows = proof.lock().unwrap();
+        if windows.len() > 128 {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(serde_json::json!([])),
+            );
+        }
+        serde_json::json!({ "ids": ids, "marker_windows": *windows })
+    } else {
+        serde_json::json!(ids)
+    };
+    (status, axum::Json(receipt))
 }
 
 #[cfg(feature = "tls")]
@@ -355,6 +418,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             dropped,
             active: Default::default(),
             peak: Default::default(),
+            proof: None,
             batch: match std::env::var("ALD_BATCH_SIZE").ok() {
                 Some(value) => {
                     let n: usize = value.parse()?;
@@ -406,4 +470,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         axum::serve(listener, router).await?;
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_ids_do_not_wrap_or_depend_on_capture_sessions() {
+        let last = AtomicU32::new(0x00ff_ffff);
+        assert_eq!(allocate_request(&last), Some(0x0100_0000));
+        last.store(u32::MAX - 1, Ordering::Relaxed);
+        assert_eq!(allocate_request(&last), Some(u32::MAX));
+        assert_eq!(allocate_request(&last), None);
+        assert_eq!(allocate_request(&last), None);
+    }
 }

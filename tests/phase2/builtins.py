@@ -46,10 +46,10 @@ with Live(fixture="./ald-markers", fields=fields) as live:
             assert time.monotonic() < deadline, r
         row = r["events"][-1]["result"]["value"]
         phase, duration = probes[probe]
-        assert (row["request_id"], row["operation"], row["phase"], row["elapsed_us"]) == (42, probe, phase, duration), row
+        assert (row["request_id"], row["operation"], row["phase"], row["elapsed_us"]) == (0x8000002a, probe, phase, duration), row
         if probe == "http":
             assert r["sampled_http_status_counts"] == {"200": 3}
-        assert row["workload_tag"] == 43
+        assert "workload_tag" not in row
         if probe == "sql":
             assert r["not_captured"]["invalid_marker"] == 1 and r["captured"] == 2
             assert r["events"][0]["result"] == {"status":"invalid_marker"}
@@ -63,6 +63,6 @@ with Live(fixture="./ald-markers", fields=fields) as live:
     while not (r := live.cli("status", session))["events"]:
         assert time.monotonic() < deadline, r
     terminal = r["events"][0]["result"]["value"]
-    assert (terminal["request_id"], terminal["operation"], terminal["phase"]) == (43, "future", "ready")
+    assert (terminal["request_id"], terminal["operation"], terminal["phase"]) == (0x8000002b, "future", "ready")
     assert live.cli("cancel", session)["probe_detached"]
     print("BUILTIN_ABI five live Aya probes, ABI mismatch rejected, invalid SQL counted, both valid fingerprints captured and detached")

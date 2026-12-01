@@ -152,6 +152,10 @@ Phase 1 P1：`&str`（pointer + length，不使用 C 字串規則）、有限單
 
 Phase 2 的 Axum／Tokio／SQLx adapter 採用版本化 marker ABI。應用提供 request context、同步與 HTTP／SQL 耗時、HTTP 狀態及 Future 生命週期；Aya 從已驗證 build 的 marker 參數擷取這些量測。登錄時應驗證 ABI 描述與 build 身分。此模式需要應用埋點，應用端量測的準確度以獨立 fixture 真值檢驗。
 
+Marker 的高 32 位元保存應用提供的 request ID，0 表示 unknown。ID 在同一個目標程序生命週期內不得重用；本 fixture 耗盡 ID 時停止配置並回覆 HTTP 503。跨 session 的查詢仍須綁定 application、build 與程序身分。客戶端的驗收資料獨立於正式 marker 欄位。
+
+Phase 2 的 SQL 指紋表僅涵蓋本 fixture 已註冊的兩種 PostgreSQL 預備陳述式。應用回報陳述式代碼，agent 查表輸出指紋，未定義的代碼回報 `invalid_marker`。新查詢形狀需要新增受核准的對照與驗證案例；目前沒有通用 SQL 正規化器。
+
 FR-203–205 的關聯率、錯配、遺失與狀態分佈須以 agent 實際輸出對照客戶端回執計算，unknown、缺筆與重複需分別列示。每個 session 維持最多 100 筆。功能驗證可將 1,000 個請求分成十批，每批 100 並行並驗證實際重疊；NFR-03 仍使用規定的連續量測視窗。
 
 ### 5.1 內建探針優先序

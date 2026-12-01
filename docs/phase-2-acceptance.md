@@ -84,3 +84,24 @@ python3 tests/phase2/web_truth.py tests/phase2/evidence/rerun/web_live.log.gz ta
 QEMU 的流量、P95、P99 與每次命中成本未達標，腳本回傳 1。正式量測仍須專屬 Linux 6.6 x86-64 主機；授權拒絕與正式效能門檻列為發布阻擋項。[五組配對與原始延遲](../tests/phase2/evidence/rerun/measure.log.gz)
 
 Phase 1 功能回歸含 Rust 單元測試、parser 與目標身分、最佳化矩陣、位置與成員擷取、存取控制、CLI／MCP、link 與 ring 壓力。第一次 session 測試與其他 QEMU 客體並跑時超過 32 秒。相同提交單獨重跑通過，30 秒 TTL 的卸載確認耗時 0.585 秒；兩次日誌都已保存。Rust 四個 workspace 的 fmt、clippy、測試與 Dashboard 的 npm audit 亦通過。[並跑失敗紀錄](../tests/phase2/evidence/rerun/session-parallel.log.gz) · [單獨重跑紀錄](../tests/phase2/evidence/rerun/session.log.gz)
+
+## 6. 複核後的決策與待驗項目
+
+- **SQL 指紋的支援範圍**。Phase 2 僅核對 fixture 已知的兩種 PostgreSQL 預備陳述式。查詢代碼與指紋的對照寫在 adapter 和 agent；其他 SQL 形狀須先增加對照與測試。驗收數字對應這兩種查詢。
+- **TTL 強制卸載**。多人共用 TCG 的 32 秒逾時仍列為待驗，單獨重跑的 0.585 秒只描述該次結果。取得專屬 Linux 6.6 x86-64 主機後，使用下列入口直接在主機執行，分別保留空載及代表性並行負載下的日誌。對照核准的 30 秒 TTL，確認到期後的命中遭排除、agent 回報卸載，並核對卸載延遲 ≤1 秒及 BPF 物件回收。此檢查與兩個 Phase 的 NFR-03 五組配對量測分開判定。
+
+```sh
+ALD_RUNNER_CLASS=dedicated ALD_RUNNER_MODE=direct tests/session-e2e.sh
+```
+
+**負向重播**。下列指令先驗證原始封存，再逐案複製並竄改輸入，核對拒絕原因及計數。CI 對每次新擷取的檔案執行相同的五項測試。舊的四行日誌保留為歷史紀錄。
+
+```sh
+python3 tests/phase2/negative_replay.py tests/phase2/evidence/rerun/agent-observations.jsonl.gz
+```
+
+**Phase 3 待審**。本分支保留選用的 `POST /api/v1/approvals/{actor}`。請將雙人核准、一次性消耗與撤銷列為 FR-304 的獨立稽核；Phase 2 功能通過不代表此路由或完整 FR-304 通過。專項測試、HTTP 契約及 agent socket 的授權邊界見[控制面審批說明](../control-plane/README.md#phase-3-fr-304-人工審批待獨立稽核)。
+
+**相依授權**。依目前授權決策保留清單，繼續以 Phase 2 CI 的非零狀態揭露拒絕。六個受影響套件中，`matchit` 由兩個 crate 的 Axum 路由引入；trace 的 Rustls 路徑引入 `subtle`、`ring`、`untrusted`、`rustls-webpki`，control-plane 的 JWT 路徑引入 `ring`、`untrusted`、`simple_asn1`。替換方案須重驗既有 TLS／HTTP/2、路由與 JWT 授權契約，並以 `scripts/release/supply-chain.sh phase-two` 通過為關閉條件。
+
+**Marker ABI**。v1 的高 32 位元全部用於 request ID，0 表示 unknown。fixture 在同一程序內最多配置 4,294,967,295 個 ID；耗盡後回覆 503。已封存的測試資料仍可重播。舊版已編譯 ELF 會因描述不符而被拒絕，須重建並重新核准。新測試在回執保存每次 marker 呼叫前後的單調時鐘及對應耗時，用 agent 時戳選出唯一一個回執，再核對 request ID。時間區間重疊且無法唯一比對時驗證失敗。此時間紀錄只在 fixture 稽核模式啟用。

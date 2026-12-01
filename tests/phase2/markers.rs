@@ -6,7 +6,7 @@ fn main() {
     let mut out = std::io::stdout().lock();
     for row in std::io::stdin().lock().lines() {
         let i: u32 = row.unwrap().parse().unwrap();
-        let prefix = (u64::from(i % 251 + 1) << 56) | (u64::from(i) << 32);
+        let prefix = u64::from(i | 0x8000_0000) << 32;
         markers::ald_http_v1(prefix | 200 << 22 | 333);
         let code = match i {
             40 => 0u64,

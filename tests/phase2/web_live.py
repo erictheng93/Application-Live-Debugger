@@ -40,7 +40,7 @@ class WebLive(Live):
         return len(actual) == len(set(actual)) == 4 and all(isinstance(i, int) and i > 0 for i in actual)
 
     def valid_sample(self, value, count):
-        return self.last_context - count < (value >> 32) & 0xffffff <= self.last_context and (value >> 22) & 1023 == 200
+        return self.last_context - count < (value >> 32) <= self.last_context and (value >> 22) & 1023 == 200
 
 
 if __name__ == "__main__":

@@ -11,17 +11,13 @@ for exe in ald-agent ald ald-artifact; do
 done
 export ALD_FIXTURE_FUNCTIONS='ald_http_v1 ald_sql_v1 ald_sync_v1 ald_future_v1 ald_future_terminal_v1'
 tests/acceptance/build-fixture.sh tests/phase2/markers.rs "$payload/ald-markers" 2 abort
-python3 - "$payload/ald-markers" <<'PYABI'
-from pathlib import Path
-import sys
-src = Path(sys.argv[1])
-data = src.read_bytes()
-assert b'ald.fixture/1;' in data
-other = src.with_name('ald-markers-other')
-other.write_bytes(data.replace(b'ald.fixture/1;', b'ald.fixture/2;'))
-other.chmod(0o755)
-PYABI
-tests/acceptance/build-evidence.sh "$payload/ald-markers-other" "$ALD_FIXTURE_FUNCTIONS"
+# Build the retired pre-release descriptor into a real ELF with its own valid evidence.
+legacy=$(mktemp -d)
+trap 'rm -rf "$legacy"' EXIT
+cp trace/src/markers.rs "$legacy/"
+sed 's@../../trace/src/markers.rs@markers.rs@' tests/phase2/markers.rs > "$legacy/main.rs"
+sed 's/request=63:32/tag=63:56[1..251];request=55:32/' trace/src/marker-schema.txt > "$legacy/marker-schema.txt"
+tests/acceptance/build-fixture.sh "$legacy/main.rs" "$payload/ald-markers-other" 2 abort
 cp probe/target/bpfel-unknown-none/release/ald-ebpf tests/acceptance/live.py tests/phase2/builtins.py "$payload/"
 echo 'python3 -u builtins.py' > "$payload/run"
 tests/runner/run.sh "$payload"

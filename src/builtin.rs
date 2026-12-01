@@ -40,11 +40,7 @@ impl Builtin {
     }
 
     pub fn decode(self, word: u64) -> Option<Value> {
-        let workload_tag = word >> 56;
-        if !(1..=251).contains(&workload_tag) {
-            return None;
-        }
-        let id = (word >> 32) & 0xffffff;
+        let id = word >> 32;
         let packed = word as u32;
         let (phase, elapsed, status) = match self {
             Self::Http => {
@@ -88,7 +84,7 @@ impl Builtin {
             self
         };
         Some(
-            json!({"request_id":(id != 0).then_some(id),"workload_tag":workload_tag,"operation":operation,"phase":phase,
+            json!({"request_id":(id != 0).then_some(id),"operation":operation,"phase":phase,
             "elapsed_us":elapsed,"possibly_saturated":elapsed == limit,"http_status":status,
             "query_fingerprint":fingerprint}),
         )
@@ -108,7 +104,7 @@ mod tests {
     #[test]
     fn decodes_only_the_versioned_scalar_contract() {
         let row = Builtin::Http
-            .decode(1 << 56 | 42 << 32 | 503 << 22 | 900)
+            .decode(u64::from(u32::MAX) << 32 | 503 << 22 | 900)
             .unwrap();
         assert_eq!(
             (
@@ -116,13 +112,10 @@ mod tests {
                 row["elapsed_us"].as_u64(),
                 row["request_id"].as_u64()
             ),
-            (Some(503), Some(900), Some(42))
+            (Some(503), Some(900), Some(u64::from(u32::MAX)))
         );
         assert!(Builtin::Http.decode(1).is_none());
-        assert_eq!(
-            Builtin::Future.decode(1 << 56 | 4 << 29).unwrap()["phase"],
-            "cancel"
-        );
-        assert!(Builtin::Sql.decode(1 << 56 | 1 << 30).unwrap()["request_id"].is_null());
+        assert_eq!(Builtin::Future.decode(4 << 29).unwrap()["phase"], "cancel");
+        assert!(Builtin::Sql.decode(1 << 30).unwrap()["request_id"].is_null());
     }
 }

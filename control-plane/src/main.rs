@@ -353,7 +353,6 @@ async fn approve(
     Path(actor): Path<String>,
     body: Payload,
 ) -> Result<Json<Value>> {
-    let _guard = s.admission.lock().await;
     if s.grant(&c)?.role != Role::Admin || actor == c.sub {
         return Err(ErrCode("unauthorized"));
     }
@@ -373,7 +372,11 @@ async fn approve(
     let request = authorized(&v, a)?;
     s.verified(id, a)?;
     check_agent(id, a).await?;
+    let _guard = s.admission.lock().await;
     s.grant(&c)?;
+    if s.db.revoked(&actor)? {
+        return Err(ErrCode("unauthorized"));
+    }
     let (plan, digest) = reviewed_plan(a, &request, &actor, recipient.role)?;
     let expires = s.db.approve(&actor, id, &c.sub, &digest, &plan, c.exp)?;
     Ok(Json(
