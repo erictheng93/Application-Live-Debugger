@@ -88,6 +88,20 @@ test("browser capture through the HTTP service, cancellation, TTL after disconne
   assert.equal(fields[0], requestId);
   assert.ok(Number(fields[4]) >= (wholeWorkload ? 75000 : 50000));
   if (wholeWorkload) {
+    const archive = require("node:fs").readFileSync(process.env.ALD_E2E_TRACE, "utf8");
+    const recorded = archive.trimEnd().split("\n").map((line) => JSON.parse(line)).find(
+      (event) => String(event.request_id) === requestId && event.operation === "sql" && event.phase === "end",
+    );
+    assert.ok(recorded);
+    if (recorded.execution) {
+      const thread = sql.first().getByText("執行緒 " + recorded.execution.thread_id, { exact: true });
+      assert.equal(await thread.isVisible(), false);
+      await sql.first().locator("summary").click();
+      await thread.waitFor();
+    } else {
+      // Sealed archives from before execution metadata have no details to show.
+      assert.equal(await sql.first().locator("details").count(), 0);
+    }
     const http = spanRows
       .filter({ has: page.getByRole("cell", { name: "http", exact: true }) })
       .filter({ has: page.getByRole("cell", { name: "end", exact: true }) });

@@ -15,6 +15,15 @@ const element = (name, content) => {
   node.textContent = content;
   return node;
 };
+function eventDetails(label, execution) {
+  const tid = execution?.thread_id;
+  if (!Number.isInteger(tid) || tid < 1 || tid > 0x7fffffff) return label;
+  const details = document.createElement("details");
+  const summary = element("summary", text(label));
+  summary.setAttribute("aria-label", "Event details · " + text(label));
+  details.append(summary, element("div", "執行緒 " + tid));
+  return details;
+}
 function table(id, headings, rows, empty) {
   clean(id);
   if (!rows.length) {
@@ -318,7 +327,7 @@ function openSession(session) {
   function add(event) {
     const result = event.result;
     rows.push([
-      event.timestamp_ns,
+      eventDetails(event.timestamp_ns, event.execution),
       event.function,
       result?.status,
       result?.status === "captured" ? result.value : null,
@@ -482,7 +491,7 @@ function showTimeline(rows) {
       .slice(0, 100)
       .map((s) => [
         s.request_id ?? "unknown",
-        s.span_id,
+        eventDetails(s.span_id, s.execution),
         s.operation,
         s.phase,
         s.elapsed_us,

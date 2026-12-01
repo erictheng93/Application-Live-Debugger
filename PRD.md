@@ -143,7 +143,7 @@ Phase 1 P1：`&str`（pointer + length，不使用 C 字串規則）、有限單
 | FR-201 | 多層 Struct / 指標鏈 | DWARF 解析成員位移與 pointer 解參照；在已知 fixture 精確讀取 `order.customer.id` 等核准欄位；不讀取相鄰未授權欄位。循環、NULL、溢位或超深路徑安全拒絕。 |
 | FR-202 | Rust 型別 | 支援巢狀 Struct、已驗證的 `&str`、`String`、有限 `Vec` 與已核准 reference/Box；依具體 Build 驗證 layout、長度、有效 UTF-8 與截斷。Option/Result、f32/f64 可列 P1，未驗證不宣稱支援。 |
 | FR-203 | Built-in Probe Registry | Aya 預編譯標準探針，含同步函式延遲、HTTP 延遲/狀態分佈、SQL 慢查詢時間。每個 adapter 公布版本、符號與前置條件；版本不匹配時拒絕啟用。 |
-| FR-204 | Async Context | Axum + Tokio + SQLx fixture 下區分 Future creation、poll、ready、取消及 wall-clock；以明確 context ID 或可證實的 OTel 關聯，不能以 TID 推斷 request。 |
+| FR-204 | Async Context | Axum + Tokio + SQLx fixture 下區分 Future creation、poll、ready、取消及 wall-clock；請求歸屬只使用應用明示的 request_id（可由已驗證的 OTel context 提供）。TID 可作為執行位置的中繼資料輸出至 `execution.thread_id`；產品、API 與 UI 不得以 TID 作為請求關聯鍵。缺少 request_id 時保留 unknown。 |
 | FR-205 | HTTP / SQL 診斷 | 同一 request 可串聯 handler 與 DB span；能識別測試注入的慢查詢。HTTP/2、多路復用、TLS、無 context 時不錯配；不能辨識則標示 unknown。預設僅 metadata、延遲、正規化查詢指紋，不讀取 body、headers、SQL 參數。 |
 | FR-206 | API 與 SSE | 版本化 REST/OpenAPI，提供應用、build、symbols、probe、session、audit；SSE 僅已授權脫敏資料，具事件序號、重連、drop/缺口提示及背壓。 |
 | FR-207 | Web Dashboard | Application/Process Explorer、Source Viewer、Variable Inspector、Request Timeline、Probe Manager、Audit；可選行、欄位、TTL，查閱結果、狀態與取消。UI 不能繞過 API 授權。 |

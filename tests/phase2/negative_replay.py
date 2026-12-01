@@ -5,10 +5,15 @@ import sys
 from copy import deepcopy
 from contextlib import contextmanager
 
-from web_truth import CANARIES, FINGERPRINTS, check, encode, scan
+from web_truth import CANARIES, FINGERPRINTS, check, encode, scan, thread_spread
 
 
 def replay(path):
+    # Two requests share a worker. Only the first crosses workers, even when
+    # unknown events occur on both workers and the first request repeats a hit.
+    assert thread_spread([(1, 5), (1, 5), (1, 6), (2, 5), (None, 5), (None, 6)], 3) == {
+        "known_requests": 2, "multi_thread_requests": 1, "unknown_requests": 1, "multi_thread_rate": 0.5,
+    }
     with gzip.open(path, "rt") as archive:
         original = [json.loads(line) for line in archive]
     audit = original.pop()

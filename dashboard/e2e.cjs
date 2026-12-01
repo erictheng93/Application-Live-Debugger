@@ -93,7 +93,7 @@ test("verified source, authorization, loss, precision, disconnect recovery and p
           body += frame(
             3,
             "capture",
-            '{"function":"observe","timestamp_ns":101,"result":{"status":"captured","value":18446744073709551615}}',
+            '{"function":"observe","timestamp_ns":101,"execution":{"thread_id":417},"result":{"status":"captured","value":18446744073709551615}}',
           );
         } else if (stopped)
           body += frame(
@@ -116,12 +116,15 @@ test("verified source, authorization, loss, precision, disconnect recovery and p
           {
             request_id: 5,
             span_id: "db",
+            execution: { thread_id: 417 },
             operation: "sql",
             query_fingerprint: "list_orders",
             elapsed_us: 35000,
           },
+          { request_id: null, span_id: "unattributed", operation: "future", phase: "poll", execution: { thread_id: 417 } },
         ];
-        if (url.searchParams.has("request_id") && url.searchParams.get("request_id") !== "5") data = [];
+        if (url.searchParams.has("request_id"))
+          data = data.filter((row) => String(row.request_id ?? "unknown") === url.searchParams.get("request_id"));
         break;
       case "/audit":
         data = [
@@ -155,11 +158,25 @@ test("verified source, authorization, loss, precision, disconnect recovery and p
   );
   await page.getByRole("cell", { name: "4 dropped" }).waitFor();
   await page.getByRole("cell", { name: "18446744073709551615", exact: true }).waitFor();
+  const capture = page.locator("#events");
+  assert.equal(await capture.getByText("執行緒 417").isVisible(), false);
+  await capture.getByLabel("Event details · 101").click();
+  await capture.getByText("執行緒 417").waitFor();
   await page.getByRole("button", { name: "Cancel capture" }).click();
   await page.locator("#report").filter({ hasText: "stopping · detach unconfirmed" }).waitFor();
   await page.locator("#report").filter({ hasText: "cancelled · detached" }).waitFor();
   await page.getByRole("button", { name: "Request timeline" }).click();
   await page.getByRole("cell", { name: "list_orders" }).waitFor();
+  const timeline = page.locator("#spans");
+  assert.equal(await timeline.getByText("執行緒 417").first().isVisible(), false);
+  const unknown = timeline.getByRole("row").filter({ has: page.getByRole("cell", { name: "unknown", exact: true }) });
+  await unknown.getByLabel("Event details · unattributed").click();
+  await unknown.getByText("執行緒 417").waitFor();
+  assert.equal(await unknown.getByRole("cell").first().textContent(), "unknown");
+  assert.equal(await timeline.locator("details[open]").count(), 1);
+  await page.getByLabel("Filter by request ID").fill("unknown");
+  await timeline.getByRole("cell", { name: "unknown", exact: true }).waitFor();
+  assert.equal(await timeline.locator("tbody tr").count(), 1);
   await page.getByLabel("Filter by request ID").fill("123");
   await page.getByText("No matching spans.").waitFor();
   await page.getByRole("button", { name: "Probe manager" }).click();

@@ -155,7 +155,9 @@ impl Store {
         Ok((
             app,
             build,
-            serde_json::from_str(&s).map_err(|_| ErrCode("audit_failed"))?,
+            super::session_event_shape(
+                serde_json::from_str(&s).map_err(|_| ErrCode("audit_failed"))?,
+            ),
         ))
     }
     pub fn ids(&self, actor: Option<&str>, live: bool) -> Result<Vec<(u64, String)>> {

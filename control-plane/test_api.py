@@ -79,6 +79,7 @@ class Agent(socketserver.StreamRequestHandler):
             results = self.server.text_results if field == TEXT else [
                 {"status":"read_failed"},{"status":"captured","value":18446744073709551615}]
             ev = [{"function":field["function"],"timestamp_ns":i,"result":r} for i,r in enumerate(results)]
+            ev[-1]["thread_id"] = 53  # Previous agent event shape.
             sessions[sid] = (time.monotonic() + args.get("duration_seconds", 15),
                              dict(field, session_id=sid, build_id=self.server.identity["build_id"],
                                   policy_id="fixture-policy",approval_ref="CHG-1",type=kind, status="active", captured=1, dropped=1,
@@ -154,7 +155,7 @@ def run(tmp, *, approvals=False):
     subprocess.run(["openssl","rsa","-in",key,"-pubout","-out",tmp/"pub.pem"], check=True,capture_output=True)
     (tmp/"source.rs").write_text(SOURCE)
     trace = dict(request_id=5, span_id=1, operation="sql", phase="end",
-                 elapsed_us=50000, http_status=None, query_fingerprint="pg_sleep_length_v1")
+                 elapsed_us=50000, http_status=None, query_fingerprint="pg_sleep_length_v1", execution={"thread_id":53})
     trace_bytes=(Path(os.environ["ALD_E2E_TRACE"]).read_bytes() if os.environ.get("ALD_E2E_TRACE")
                  else (json.dumps(trace)+"\n").encode())
     (tmp/"trace").write_bytes(trace_bytes)
@@ -328,6 +329,7 @@ def run(tmp, *, approvals=False):
         (tmp/"source.rs").write_text(SOURCE)
         rows=request("/timeline?application_id=orders&limit=1",peer)
         assert rows==[json.loads(trace_bytes.splitlines()[0])]
+        request("/timeline?application_id=orders&thread_id=53",peer,status=400)
         assert request("/timeline?application_id=stale",admin,status=400)=={"error":"unavailable"}
         (tmp/"trace").write_text(json.dumps(dict(trace,query_fingerprint=CANARY))+"\n")
         assert request("/timeline?application_id=orders",peer,status=409)=={"error":"build_mismatch"}
@@ -335,6 +337,7 @@ def run(tmp, *, approvals=False):
         doc=request("/openapi.json",admin)
         assert doc["paths"]["/sessions/{id}/events"]["get"]["parameters"][1]["name"]=="Last-Event-ID"
         s=request("/sessions",peer,"POST",FIELD)
+        assert s["events"][-1]["execution"] == {"thread_id":53} and "thread_id" not in s["events"][-1]
         path=f"/sessions/{s['session_id']}"
         assert {"http","sql","sync","future"}.issubset({r["probe"] for r in request("/probes",viewer)["probes"]})
         request("/me",viewer)
@@ -355,7 +358,13 @@ def run(tmp, *, approvals=False):
             request(path+suffix,admin,status=403)
         request(path,admin,"DELETE",status=403)
         request(path,peer,"DELETE")
+        # Simulate a detached snapshot persisted before the event-shape update.
+        with sqlite3.connect(tmp/"db") as db:
+            db.execute("""UPDATE sessions SET snapshot=json_set(json_remove(snapshot,'$.events[1].execution'),'$.events[1].thread_id',53) WHERE id=?""",(s["session_id"],))
+        event = request(path,peer)["events"][1]
+        assert event["execution"] == {"thread_id":53} and "thread_id" not in event
         frames=request(path+"/events",peer,**{"Last-Event-ID":"1"})
+        assert json.loads(frames.split("data: ",1)[1].splitlines()[0]) == event
         assert "id: 1\n" not in frames and "event: gap" in frames and "event: status" in frames
         exported=collector.received.get(timeout=5)
         records=json.loads(exported)["resourceLogs"][0]["scopeLogs"][0]["logRecords"]

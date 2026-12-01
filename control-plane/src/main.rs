@@ -304,9 +304,27 @@ async fn build(
     v["source_sha256"] = json!(a.source_sha256);
     Ok(Json(v))
 }
+/// The previous agent and persisted snapshots placed the kernel TID on the event.
+fn session_event_shape(mut value: Value) -> Value {
+    if let Some(events) = value.get_mut("events").and_then(Value::as_array_mut) {
+        for event in events.iter_mut().filter_map(Value::as_object_mut) {
+            if let Some(tid) = event.remove("thread_id")
+                && !event.contains_key("execution")
+                && tid
+                    .as_i64()
+                    .is_some_and(|n| (1..=i64::from(i32::MAX)).contains(&n))
+            {
+                event.insert("execution".into(), json!({"thread_id":tid}));
+            }
+        }
+    }
+    value
+}
+
 async fn call(cmd: Command) -> Result<Value> {
     protocol::call(cmd)
         .await
+        .map(session_event_shape)
         .map_err(|e| ErrCode(protocol::wire_code(&e)))
 }
 async fn check_agent(id: &str, a: &Application) -> Result<()> {

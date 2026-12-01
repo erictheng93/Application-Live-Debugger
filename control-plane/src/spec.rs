@@ -109,7 +109,10 @@ fn response_schema(handler: &str) -> Value {
             "location" | "details" | "fixture" | "info" | "paths" | "components" => {
                 json!({"type":"object"})
             }
-            "fields" | "events" | "servers" | "security" => {
+            "events" => {
+                json!({"type":"array","items":{"$ref":"#/components/schemas/CaptureEvent"}})
+            }
+            "fields" | "servers" | "security" => {
                 json!({"type":"array","items":{"type":"object"}})
             }
             "adapter_version" | "pid" | "start_time_ticks" | "session_id" | "captured"
@@ -127,6 +130,9 @@ fn response_schema(handler: &str) -> Value {
             properties["pc"] = json!({"type":"integer","minimum":0,"description":"Available to operators and administrators."})
         }
         "timeline" => {
+            properties["execution"] = json!({"$ref":"#/components/schemas/Execution"});
+            properties["request_id"]["description"] =
+                json!("Application-supplied request identity. Null denotes unknown context.");
             properties["workload_tag"] = json!({"type":"integer","minimum":1,"maximum":251});
             properties["possibly_saturated"] = json!({"type":"boolean"});
             properties["query_fingerprint"]["enum"] =
@@ -187,7 +193,11 @@ fn operation(path: &str, method: &str, handler: &str) -> Value {
         params.push(
             json!({"name":"Last-Event-ID","in":"header","schema":{"type":"integer","minimum":0}}),
         );
-        op["responses"]["200"]["content"] = json!({"text/event-stream":{"schema":{"type":"string"},"description":"Ordered capture records, terminal gap and final status."}});
+        op["responses"]["200"]["description"] = json!(
+            "Ordered SSE frames. Each capture frame carries a CaptureEvent. Optional execution.thread_id describes the thread running that event. Request identity comes only from the application request_id. Terminal gap and status frames follow captures."
+        );
+        op["responses"]["200"]["content"] =
+            json!({"text/event-stream":{"schema":{"type":"string"}}});
     }
     if !params.is_empty() {
         op["parameters"] = json!(params)
@@ -223,6 +233,8 @@ fn document() -> Value {
         .remove("$defs")
         .unwrap_or(json!({}));
     let mut schemas = json!({"Error":{"type":"object","required":["error"],"properties":{"error":{"type":"string","enum":protocol::ERROR_CODES}}}});
+    schemas["Execution"] = json!({"type":"object","additionalProperties":false,"required":["thread_id"],"properties":{"thread_id":{"type":"integer","minimum":1,"maximum":i32::MAX,"description":"Kernel thread running this event. A request can move between threads and a thread can serve many requests. Never use it for request correlation."}}});
+    schemas["CaptureEvent"] = json!({"type":"object","properties":{"execution":{"$ref":"#/components/schemas/Execution"}}});
     for (k, v) in defs.as_object().unwrap() {
         if k != "ExpectedTarget" {
             schemas[k] = v.clone();

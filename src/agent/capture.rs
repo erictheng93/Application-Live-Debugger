@@ -358,7 +358,7 @@ fn drain(session: &mut Session, job: &Capture, report: &Shared) -> Result<()> {
             "result": payload,
         });
         if job.builtin.is_some() && raw.status == ald_probe::CAPTURED {
-            event["thread_id"] = json!(raw.marker_tid());
+            event["execution"] = json!({ "thread_id": raw.marker_tid() });
         }
         events.push(event);
     }

@@ -82,10 +82,24 @@ def capture(live, idx, probes, requests, gated):
             status = live.cli("cancel", sid)
         assert status["probe_detached"], status["reason"]
         sessions[probe] = status
-    return dict(batch=idx, gated=gated, receipts=receipts, sessions=sessions)
+    return dict(evidence_version=2, batch=idx, gated=gated, receipts=receipts, sessions=sessions)
+
+
+def thread_spread(request_threads, total_requests):
+    by_request = defaultdict(set)
+    for request_id, tid in request_threads:
+        if request_id is not None:
+            by_request[request_id].add(tid)
+    known = len(by_request)
+    multiple = sum(len(tids) > 1 for tids in by_request.values())
+    return dict(known_requests=known, multi_thread_requests=multiple,
+                unknown_requests=total_requests - known, multi_thread_rate=multiple / known if known else None)
 
 
 def check(records):
+    version = records[0].get("evidence_version", 1)
+    assert version in (1, 2) and all(r.get("evidence_version", 1) == version for r in records)
+    request_threads = []
     contexts, spans, observations = set(), set(), []
     counts, http, fingerprints = Counter(), Counter(), Counter()
     per_probe = defaultdict(Counter)
@@ -94,6 +108,7 @@ def check(records):
         # Archives from the pre-release ABI contain an independent sequence tag.
         # New receipts identify the call by its CLOCK_MONOTONIC window and duration.
         timed = "marker_windows" in rec["receipts"][0]
+        assert version == 1 or timed
         windows = defaultdict(list)
         remaining_windows = set()
         for r in rec["receipts"]:
@@ -136,7 +151,13 @@ def check(records):
                 v = event["result"]["value"]
                 if timed:
                     assert "workload_tag" not in v
-                    matches = [key for lo, hi, key in windows[probe, event["thread_id"], v["elapsed_us"]]
+                    if version == 2:
+                        assert "thread_id" not in event and set(event["execution"]) == {"thread_id"}
+                        tid = event["execution"]["thread_id"]
+                        assert type(tid) is int and 0 < tid <= 0x7fffffff
+                    else:
+                        tid = event["thread_id"]
+                    matches = [key for lo, hi, key in windows[probe, tid, v["elapsed_us"]]
                                if lo <= event["timestamp_ns"] <= hi]
                     assert len(matches) <= 1, ("ambiguous receipt windows", probe, event["timestamp_ns"])
                     if not matches:
@@ -180,6 +201,10 @@ def check(records):
                     counts["duplicates"] += 1
                 row = {k: v[k] for k in ("request_id", "operation", "phase", "elapsed_us",
                                          "http_status", "query_fingerprint")}
+                if version == 2:
+                    row["execution"] = {"thread_id": tid}
+                    if rec["gated"]:
+                        request_threads.append((v["request_id"], tid))
                 if timed:
                     # The fixture emits one span per known request and operation.
                     # Unknown events stay separate. Only agent values enter the archive.
@@ -220,6 +245,10 @@ def check(records):
     assert summary["requests"] == 1000 and rate >= .95 and len(fingerprints) == 2, summary
     assert http == {"200":980,"408":10,"500":10}, summary
     assert counts["unknown"] and all(c["unknown"] > 0 for c in per_probe.values())
+    if version == 2:
+        summary["thread_spread"] = thread_spread(request_threads, summary["requests"])
+        expected_unknown = sum(r["mode"] == "unknown" for rec in records if rec["gated"] for r in rec["receipts"])
+        assert summary["thread_spread"]["unknown_requests"] == expected_unknown
     reference = next(r for r in records[0]["receipts"] if r["mode"] == "slow")
     summary["slow_receipt"] = dict(request_id=reference["context"], http_status=reference["status"],
                                    query_fingerprint=FINGERPRINTS[reference["sequence"] % 2], sequence=reference["sequence"])

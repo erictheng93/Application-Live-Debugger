@@ -114,3 +114,9 @@ python3 tests/phase2/negative_replay.py tests/phase2/evidence/rerun/agent-observ
 python3 tests/phase2/web_truth.py tests/phase2/evidence/abi-review/web-live.log.gz target/phase2/review
 python3 tests/phase2/negative_replay.py target/phase2/review/agent-observations.jsonl.gz
 ```
+
+## 7. 事件的執行位置（FR-204）
+
+內建探針以 `execution.thread_id` 回報該次命中的 Linux 執行緒。請求身分只取應用提供的 `request_id`。Dashboard 可在單筆擷取事件或 Timeline 事件展開「執行緒」，unknown 保留原狀。既有 SQLite session 快照在讀取時轉成新版結構；沒有執行緒資訊的舊封存不補值。
+
+跨執行緒比例只使用 1,000 個主要請求的 agent 事件。分母為至少觀測到一筆非空 request ID 的不同請求數；分子為其中實際觀測到至少兩個不同 TID 的請求數。比對器先以 request ID 分組，再計算組內不同的執行緒；unknown 與另外兩個 Future 生命週期案例分開列示。

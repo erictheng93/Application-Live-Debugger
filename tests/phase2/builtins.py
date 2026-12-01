@@ -44,6 +44,10 @@ with Live(fixture="./ald-markers", fields=fields) as live:
         deadline = time.monotonic() + 5
         while len((r := live.cli("status", session))["events"]) < 3:
             assert time.monotonic() < deadline, r
+        # The marker fixture calls each probe on its main Linux thread.
+        for event in r["events"]:
+            assert event["execution"] == {"thread_id": target["pid"]}
+            assert "thread_id" not in event
         row = r["events"][-1]["result"]["value"]
         phase, duration = probes[probe]
         assert (row["request_id"], row["operation"], row["phase"], row["elapsed_us"]) == (0x8000002a, probe, phase, duration), row

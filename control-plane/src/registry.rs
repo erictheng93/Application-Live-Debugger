@@ -120,7 +120,14 @@ pub(super) async fn source(
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct Execution {
+    thread_id: i32,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Trace {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    execution: Option<Execution>,
     request_id: Option<u32>,
     span_id: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -165,6 +172,7 @@ fn traces(bytes: &[u8], q: &TimelineQuery) -> Result<Vec<Value>> {
         };
         if !ok
             || t.span_id == 0
+            || t.execution.as_ref().is_some_and(|e| e.thread_id <= 0)
             || t.request_id == Some(0)
             || t.workload_tag.is_some_and(|v| !(1..=251).contains(&v))
             || !matches!(
@@ -195,6 +203,7 @@ fn traces(bytes: &[u8], q: &TimelineQuery) -> Result<Vec<Value>> {
     Ok(rows)
 }
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct TimelineQuery {
     application_id: String,
     request_id: Option<String>,
@@ -236,6 +245,46 @@ pub(super) async fn timeline(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn execution_is_optional_and_cannot_associate_an_unknown_request() {
+        let q = TimelineQuery {
+            application_id: "fixture".into(),
+            request_id: Some("unknown".into()),
+            offset: None,
+            limit: None,
+        };
+        let mut row = json!({"request_id":null,"span_id":1,"operation":"sync","phase":"end",
+            "elapsed_us":8,"http_status":null,"query_fingerprint":null});
+        let read = |v: &Value, query: &TimelineQuery| traces(format!("{v}\n").as_bytes(), query);
+        assert_eq!(read(&row, &q).unwrap(), vec![row.clone()]);
+        row["execution"] = json!({"thread_id":53});
+        assert_eq!(read(&row, &q).unwrap(), vec![row.clone()]);
+        assert!(
+            read(
+                &row,
+                &TimelineQuery {
+                    request_id: Some("53".into()),
+                    ..q
+                }
+            )
+            .unwrap()
+            .is_empty()
+        );
+        let all = TimelineQuery {
+            application_id: "fixture".into(),
+            request_id: None,
+            offset: None,
+            limit: None,
+        };
+        for invalid in [
+            json!({"thread_id":0}),
+            json!({"thread_id":2147483648u64}),
+            json!({"thread_id":53,"value":"private"}),
+        ] {
+            row["execution"] = invalid;
+            assert!(matches!(read(&row, &all), Err(ErrCode("invalid_event"))));
+        }
+    }
     #[test]
     fn rejects_unrecognized_trace_payloads() {
         let line=br#"{"request_id":null,"span_id":1,"operation":"sql","phase":"end","elapsed_us":1,"http_status":null,"query_fingerprint":"CANARY"}
