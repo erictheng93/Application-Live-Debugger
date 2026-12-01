@@ -1,8 +1,16 @@
 name: Phase 1 verification
 on:
   pull_request:
+    paths-ignore: ["**.md"]
   push:
+    branches: [main]
+    paths-ignore: ["**.md"]
   workflow_dispatch:
+
+# A newer push to the same branch or pull request supersedes the run in progress.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -102,7 +110,7 @@ jobs:
         id: supply_chain
         continue-on-error: true
         run: |
-          scripts/release/supply-chain.sh 2>&1 | tee target/release-evidence/supply-chain.log
+          scripts/release/supply-chain.sh phase-one 2>&1 | tee target/release-evidence/supply-chain.log
       - name: Target identity
         id: identity
         continue-on-error: true

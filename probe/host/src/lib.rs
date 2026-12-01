@@ -1,7 +1,9 @@
 //! Agent-internal API. Plans originate in authenticated host policy and DWARF resolution.
 #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
 use ald_probe_wire::*;
-pub use ald_probe_wire::{CAPTURED, READ_FAILED, RawEvent, TRUNCATED, UNMATCHED};
+pub use ald_probe_wire::{
+    ADDRESS_OVERFLOW, CAPTURED, CYCLE, NULL_POINTER, READ_FAILED, RawEvent, TRUNCATED, UNMATCHED,
+};
 
 #[derive(Clone, Copy)]
 pub enum Operand {
@@ -15,8 +17,25 @@ pub enum Operand {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Scalar,
+    BuiltinScalar,
     Return,
     CString,
+    Member {
+        links: [u16; 3],
+        count: u8,
+        offset: u16,
+        sequence: Sequence,
+        data_offset: u16,
+        length_offset: u16,
+        capacity_offset: Option<u16>,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Sequence {
+    Scalar,
+    Text,
+    Vector,
 }
 
 #[derive(Clone, Copy)]
@@ -62,7 +81,7 @@ impl Plan<'_> {
             } => (REGISTER_VALUE, register, displacement as u64),
             Operand::Constant(v) => (CONSTANT, 0, v),
         };
-        let w = WirePlan {
+        let mut w = WirePlan {
             version: VERSION,
             session_id: self.session_id,
             pid: self.pid,
@@ -79,15 +98,39 @@ impl Plan<'_> {
             register: reg.try_into().map_err(|_| "invalid_plan")?,
             argument,
             mode: match self.mode {
-                Mode::Scalar => SCALAR,
+                Mode::Scalar | Mode::BuiltinScalar => SCALAR,
                 Mode::Return => RETURN,
                 Mode::CString => C_STRING,
+                Mode::Member { sequence, .. } => match sequence {
+                    Sequence::Scalar => MEMBER,
+                    Sequence::Text => TEXT,
+                    Sequence::Vector => VECTOR,
+                },
             },
-            reserved: [0; 5],
+            builtin_tid: u8::from(self.mode == Mode::BuiltinScalar),
             start_ticks: self.start_time_ticks,
             leader_offset: task.leader,
             start_offset: task.start,
+            ..WirePlan::default()
         };
+        if let Mode::Member {
+            links,
+            count,
+            offset,
+            sequence: _,
+            data_offset,
+            length_offset,
+            capacity_offset,
+        } = self.mode
+        {
+            w.links = links;
+            w.link_count = count;
+            w.offset = offset;
+            w.data_offset = data_offset;
+            w.length_offset = length_offset;
+            w.has_capacity = u8::from(capacity_offset.is_some());
+            w.capacity_offset = capacity_offset.unwrap_or_default();
+        }
         if !w.valid() {
             return Err("invalid_plan");
         }

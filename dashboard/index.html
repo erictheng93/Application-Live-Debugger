@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="referrer" content="no-referrer" />
+    <title>Application Live Debugger</title>
+    <link rel="stylesheet" href="/style.css" />
+    <script defer src="/app.js"></script>
+  </head>
+  <body>
+    <header>
+      <span class="mark" aria-hidden="true">λ</span><strong>Application Live Debugger</strong
+      ><span class="spacer"></span><span id="identity"></span
+      ><button id="logout" hidden>Disconnect</button>
+    </header>
+    <main>
+      <section id="connect" class="login">
+        <h1>Connect to debugger</h1>
+        <form id="login">
+          <label>OIDC access token<input id="token" type="password" autocomplete="off" required /></label
+          ><button class="primary">Connect</button>
+        </form>
+      </section>
+      <p id="notice" role="alert"></p>
+      <div id="workspace" hidden>
+        <div class="explorer">
+          <div>
+            <h1>Process explorer</h1>
+            <p id="process"></p>
+          </div>
+          <label>Application<select id="application"></select></label
+          ><label>Build<select id="build"></select></label>
+        </div>
+        <nav aria-label="Debugger views">
+          <button data-view="capture" aria-current="page">Capture</button
+          ><button data-view="timeline">Request timeline</button
+          ><button data-view="probes">Probe manager</button
+          ><button data-view="audit" hidden>Audit</button>
+        </nav>
+        <section id="capture" class="view">
+          <div class="columns">
+            <article>
+              <h2>Source viewer</h2>
+              <p id="revision"></p>
+              <div id="source" tabindex="0" aria-label="Source code"></div>
+            </article>
+            <article>
+              <h2>Variable inspector</h2>
+              <form id="inspect">
+                <label>Source location<select id="location" required></select></label
+                ><label>Field<select id="field" required></select></label>
+                <p id="availability" role="status"></p>
+                <label
+                  >TTL (seconds)<input
+                    id="ttl"
+                    type="number"
+                    min="1"
+                    max="30"
+                    value="15"
+                    required /></label
+                ><button class="primary" id="start" disabled>Start capture</button>
+              </form>
+            </article>
+          </div>
+        </section>
+        <section id="timeline" class="view" hidden>
+          <div class="heading">
+            <h2>Request timeline</h2>
+            <button id="reloadTimeline">Refresh</button>
+          </div>
+          <label>Filter by request ID<input id="requestFilter" type="search" /></label>
+          <div id="spans"></div>
+          <div id="pages" class="pager" hidden>
+            <button id="prevSpans">Previous</button><span id="spanRange"></span
+            ><button id="nextSpans">Next</button>
+          </div>
+        </section>
+        <section id="probes" class="view" hidden>
+          <div class="heading">
+            <h2>Probe manager</h2>
+            <button id="reloadProbes">Refresh</button>
+          </div>
+          <div id="sessions"></div>
+        </section>
+        <section id="audit" class="view" hidden>
+          <h2>Audit</h2>
+          <form id="auditFilter" class="filters">
+            <label>Actor<input id="actor" /></label><label>Target<input id="target" /></label
+            ><label>Since<input type="datetime-local" id="since" /></label
+            ><label>Until<input type="datetime-local" id="until" /></label><button>Search</button>
+          </form>
+          <div id="records"></div>
+          <button id="olderAudit" hidden>Older records</button>
+        </section>
+        <section id="current" hidden>
+          <div class="heading">
+            <h2>Capture events</h2>
+            <button id="cancel">Cancel capture</button>
+          </div>
+          <p id="report" role="status"></p>
+          <p id="stream" role="status"></p>
+          <div id="events"></div>
+        </section>
+      </div>
+    </main>
+  </body>
+</html>

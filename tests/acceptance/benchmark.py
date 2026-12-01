@@ -52,7 +52,7 @@ def group_rss(usage):
     return sum(rss for _, rss in usage.values())
 
 
-def traffic(live, rate, seconds, stop=None, batch_size=1, samples=None):
+def traffic(live, rate, seconds, stop=None, batch_size=1, samples=None, *, fixed_deadline=False):
     """Pace individual requests and check every normal application response."""
     count = int(rate * seconds)
     period = 1_000_000_000 // rate
@@ -71,7 +71,9 @@ def traffic(live, rate, seconds, stop=None, batch_size=1, samples=None):
         start = time.monotonic_ns()
         # Without a stop event every requested call is sent even if the window overruns; the overrun
         # shows up in elapsed time and the achieved rate instead of silently shrinking the request count.
-        if stop is not None and (start >= origin + duration or stop.is_set()):
+        if (fixed_deadline or stop is not None) and start >= origin + duration:
+            break
+        if stop is not None and stop.is_set():
             break
         stop_index = min(index + batch_size, count)
         if batch_size > 1:
@@ -80,7 +82,7 @@ def traffic(live, rate, seconds, stop=None, batch_size=1, samples=None):
         for n in range(index, stop_index):
             actual = live.hit(n) if batch_size == 1 else live.fixture.stdout.readline().decode().strip()
             end = time.monotonic_ns()
-            if actual != f"{n},{n - 50},{17 * n - 847}":
+            if not live.valid_response(n, actual):
                 raise RuntimeError("unexpected application response")
             samples.append(end - start)
         if index and index % rate == 0:
@@ -103,13 +105,14 @@ def bpf_objects():
             for kind in ("map", "prog", "link")}
 
 
-def workload(live, rate, windows, attached, pair, batch_size=1):
+def workload(live, rate, windows, attached, pair, batch_size=1, field=ENTRY):
     last_end = None
     series = []
     all_samples = array.array("Q")
     for seconds in windows:
-        session = live.inspect(ENTRY) if attached else None
-        samples, segment = traffic(live, rate, seconds, batch_size=batch_size)
+        session = live.inspect(field) if attached else None
+        samples, segment = traffic(live, rate, seconds, batch_size=batch_size,
+                                  fixed_deadline=os.environ.get("ALD_PERFORMANCE_MODE") == "diagnostic")
         if last_end is not None:
             segment["gap_ns"] = segment["start_ns"] - last_end
         last_end = segment["start_ns"] + round(segment["elapsed"] * 1e9)
@@ -122,7 +125,7 @@ def workload(live, rate, windows, attached, pair, batch_size=1):
             if not current["probe_detached"] or current["status"] == "failed":
                 raise RuntimeError(f"failed cleanup: {current}")
             segment["session"] = {k: current[k] for k in ("session_id", "status", "reason", "captured", "dropped")}
-            if any(e["result"]["status"] != "captured" or not 0 <= e["result"]["value"] < segment["hits"]
+            if any(e["result"]["status"] != "captured" or not live.valid_sample(e["result"]["value"], segment["hits"])
                    for e in current["events"]):
                 raise RuntimeError("invalid captured benchmark sequence")
         series.append(segment)
@@ -175,28 +178,28 @@ def window_complete(rate, segment):
     return segment["hits"] == segment["requested_hits"] and segment["hits"] / segment["elapsed"] >= 0.99 * rate
 
 
-def main():
+def main(live_fixture=None, field=ENTRY):
     mode = os.environ.get("ALD_PERFORMANCE_MODE", "release")
-    if mode not in ("hosted", "release"):
+    if mode not in ("hosted", "release", "diagnostic"):
         raise ValueError("unknown performance mode")
     jit = Path("/proc/sys/net/core/bpf_jit_enable")
     emit("ENV", {"performance_mode":mode,"reference_iterations":REFERENCE_ITERATIONS,"proposed_cpu_limit_us":PROPOSED_CPU_LIMIT_US,"bpf_jit_enable":jit.read_text().strip() if jit.exists() else None,"kernel":os.uname().release,"arch":os.uname().machine,
          "cpu":next(s for s in Path("/proc/cpuinfo").read_text().splitlines() if s.startswith("model name")),
          "toolchain":Path("toolchain.txt").read_text(),
          "bpf":subprocess.check_output(["bpftool","version"],text=True).strip(),
-         "sha256":{p:hashlib.sha256(Path(p).read_bytes()).hexdigest() for p in ("ald-fixture","ald-agent","ald-ebpf")},
+         "sha256":{p:hashlib.sha256(Path(p).read_bytes()).hexdigest() for p in ((live_fixture.binary if live_fixture else "ald-fixture"),"ald-agent","ald-ebpf")},
          "clock_ticks_per_second":os.sysconf("SC_CLK_TCK"),"cpu_groups":["fixture","agent and watchdog"],
          "sample_percent":SAMPLE_PERCENT,"warmup_seconds":WARMUP_SECONDS,"optimization":"release opt-level=3 debuginfo=2 strip=none"})
     increments = {key: [] for key in ("cpu_percent", "p95_ns", "p99_ns")}
     extra_costs = []
     sufficient = True
-    with Live(sample=SAMPLE_PERCENT, fixture_args=("--work-iterations", str(REFERENCE_ITERATIONS))) as live:
+    with live_fixture or Live(sample=SAMPLE_PERCENT, fixture_args=("--work-iterations", str(REFERENCE_ITERATIONS))) as live:
         # A just-detached probe can still be visible while kernel reclamation finishes.
         # Take the baseline before warm-up or any measurement creates a probe.
         objects = bpf_objects()
-        traffic(live, 1000, WARMUP_SECONDS)
-        warmup = live.inspect(ENTRY, count=MAX_EVENTS, ttl=SESSION_TTL_SECONDS)
-        traffic(live, 1000, WARMUP_SECONDS)
+        traffic(live, 1000, WARMUP_SECONDS, fixed_deadline=mode == "diagnostic")
+        warmup = live.inspect(field, count=MAX_EVENTS, ttl=SESSION_TTL_SECONDS)
+        traffic(live, 1000, WARMUP_SECONDS, fixed_deadline=mode == "diagnostic")
         finished = live.cli("cancel", warmup)
         if not finished["probe_detached"] or not finished["captured"]:
             raise RuntimeError("probed warm-up failed")
@@ -204,7 +207,7 @@ def main():
             observations = {}
             for attached in (bool(pair % 2), not bool(pair % 2)):
                 # The probed side attaches one session before the window and checks it after.
-                observations[attached] = workload(live, 1000, [WINDOW_SECONDS], attached, pair)
+                observations[attached] = workload(live, 1000, [WINDOW_SECONDS], attached, pair, field=field)
             base, probe = observations[False], observations[True]
             deltas = {}
             for key in increments:
@@ -235,9 +238,9 @@ def main():
                                 "max_events":MAX_EVENTS,"offered_hz":1000,
                                 "sample_windows":"one uninterrupted session per probed side, attached before the window"})
 
-        stress_base = workload(live, 10000, [3], False, "stress_baseline")
-        stress = workload(live, 10000, [3], True, "stress")
-        recovery = workload(live, 10000, [3], False, "recovery")
+        stress_base = workload(live, 10000, [3], False, "stress_baseline", field=field)
+        stress = workload(live, 10000, [3], True, "stress", field=field)
+        recovery = workload(live, 10000, [3], False, "recovery", field=field)
         # The kernel frees BPF objects asynchronously after the last FD closes.
         deadline = time.monotonic() + 5
         while (after := bpf_objects()) != objects and time.monotonic() < deadline:

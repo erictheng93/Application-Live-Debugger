@@ -22,6 +22,9 @@ def unprivileged(uid):
 
 
 class Live:
+    canaries = (CANARY,)
+    agent_output = None
+
     def __init__(self, sample=100, fixture="./ald-fixture", fields=None, public_strings=None, fixture_args=()):
         self.sample = sample
         self.fixture_args = fixture_args
@@ -38,8 +41,7 @@ class Live:
                                         **unprivileged(TARGET))
         self.agent = None
         try:
-            if self.hit(0) != "0,-50,-847":
-                raise RuntimeError("fixture did not reach its request loop")
+            self.check_ready()
             artifact = json.loads(subprocess.check_output(["./ald-artifact", self.binary]))
             approval = {
                 "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
@@ -63,8 +65,21 @@ class Live:
             self.__exit__(None, None, None)
             raise
 
+    def check_ready(self):
+        if self.hit(0) != "0,-50,-847":
+            raise RuntimeError("fixture did not reach its request loop")
+
+    @staticmethod
+    def valid_response(n, actual):
+        return actual == f"{n},{n - 50},{17 * n - 847}"
+
+    @staticmethod
+    def valid_sample(value, count):
+        return 0 <= value < count
+
     def start_agent(self):
-        self.agent = subprocess.Popen(["./ald-agent", self.policy, "./ald-ebpf", self.root], env=self.env)
+        self.agent = subprocess.Popen(["./ald-agent", self.policy, "./ald-ebpf", self.root], env=self.env,
+                                      stdout=self.agent_output, stderr=self.agent_output)
         deadline = time.monotonic() + 10
         while not (self.root / "agent.sock").is_socket():
             if self.agent.poll() is not None or time.monotonic() > deadline:
@@ -82,7 +97,7 @@ class Live:
     def cli(self, *args, request=None, error=None, actor=ACTOR):
         proc = subprocess.run(["./ald", *map(str, args)], env=self.env, input=json.dumps(request),
                               text=True, capture_output=True, timeout=15, **unprivileged(actor))
-        if CANARY in proc.stdout + proc.stderr:
+        if any(secret in proc.stdout + proc.stderr for secret in self.canaries):
             raise RuntimeError("CLI disclosed canary")
         if error is not None:
             if proc.returncode == 0 or proc.stderr.strip() != error or proc.stdout:

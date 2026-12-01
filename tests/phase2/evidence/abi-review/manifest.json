@@ -1,0 +1,39 @@
+{
+  "source_commit": "30534d6e6e9fad5bf868a567e624f620f6bef104",
+  "guest_runs": {
+    "web-live": {
+      "agent_sha256": "7ce685b03720bc95d813d3f5c00304ae96035f802f186ef105b21827aae25959",
+      "kernel": "6.6.142-0-virt",
+      "exit": 0
+    },
+    "builtins": {
+      "agent_sha256": "7ce685b03720bc95d813d3f5c00304ae96035f802f186ef105b21827aae25959",
+      "kernel": "6.6.142-0-virt",
+      "exit": 0
+    },
+    "probe": {
+      "agent_sha256": null,
+      "kernel": "6.6.142-0-virt",
+      "exit": 0
+    },
+    "session": {
+      "agent_sha256": "7ce685b03720bc95d813d3f5c00304ae96035f802f186ef105b21827aae25959",
+      "kernel": "6.6.142-0-virt",
+      "exit": 0
+    }
+  },
+  "sha256": {
+    "agent-observations.jsonl.gz": "3b0048ca01e3a6cf4ecff016ded12dc56839196d7e7f7a1ee596839714032f56",
+    "approval.log": "68b97068c204255653c6f9adb2fe91c8e1b015844ae0256278604ddf624566d5",
+    "browser.log": "efd5257e4ad5b891e2f14d0c7b26840a24f85f810daa21e0dd8e4afb98938490",
+    "builtins.log.gz": "fb77ecf4f0c0b7f49e29fd450287edf6a2d45ab590bcc0bcce1bfe1af722ca3e",
+    "historical-negative.log": "907efebed745b568a6590e225bedaa27b36305704ccb7a57543ae697891a75f7",
+    "kernel-truth.json": "eb44e8b99bbf155da09ca89d5c3897d97066f49cdc3550225aaca8d21e26f35c",
+    "negative.log": "907efebed745b568a6590e225bedaa27b36305704ccb7a57543ae697891a75f7",
+    "probe.log.gz": "b89f4191710ff36709e5bab67052fa747f8fa7b432910e0c0b21224a191aa70b",
+    "session.log.gz": "a7fc663621d4c3968b942e2880621910fa4ae4cb62118b0e73b2cce1c6a0b018",
+    "supply.json": "cd20eaa2bbce681276792e34643e641e2a27812b371c353303f11b056b35dd52",
+    "web-live.log.gz": "4a9ee439ee0d7c9e2f328625541fbcf5a76afe7de9b452c1d2484ae49714bfd5",
+    "workspaces.log.gz": "8724dbd97f087bad157a885203e79947636ab8271d25ed1d221561c1275fa16c"
+  }
+}

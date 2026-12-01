@@ -1,0 +1,206 @@
+{
+  "source_commit": "8e554325a0bf2d05b474681d687bd0a837f02a66",
+  "agent_sha256": "23fa1ebddcc7788d3bb99ab1cae09f8cccd9c16f5a3f6661393f050b08293299",
+  "application_fixture_executable_sha256": "3f66ff5e9fee47b4ad267e603302c63719b9dd474760dcd7d6d367ceb88a0cdb",
+  "guest_exit_codes": {
+    "builtins": [
+      0
+    ],
+    "members": [
+      0
+    ],
+    "control_live": [
+      0
+    ],
+    "web_live": [
+      0
+    ],
+    "measure": [
+      1
+    ],
+    "linux-units": [
+      0
+    ],
+    "registry": [
+      0
+    ],
+    "identity": [
+      0
+    ],
+    "parser": [
+      0
+    ],
+    "probe": [
+      0
+    ],
+    "matrix": [
+      0
+    ],
+    "locations": [
+      0
+    ],
+    "guard": [
+      0
+    ],
+    "control": [
+      0
+    ],
+    "session": [
+      0
+    ],
+    "link": [
+      0
+    ],
+    "stress": [
+      0
+    ]
+  },
+  "guest_builds": {
+    "builtins": [
+      {
+        "kernel": "6.6.142-0-virt",
+        "ald_agent_sha256": "23fa1ebddcc7788d3bb99ab1cae09f8cccd9c16f5a3f6661393f050b08293299"
+      }
+    ],
+    "members": [
+      {
+        "kernel": "6.6.142-0-virt",
+        "ald_agent_sha256": "23fa1ebddcc7788d3bb99ab1cae09f8cccd9c16f5a3f6661393f050b08293299"
+      }
+    ],
+    "control_live": [
+      {
+        "kernel": "6.6.142-0-virt",
+        "ald_agent_sha256": "23fa1ebddcc7788d3bb99ab1cae09f8cccd9c16f5a3f6661393f050b08293299"
+      }
+    ],
+    "web_live": [
+      {
+        "kernel": "6.6.142-0-virt",
+        "ald_agent_sha256": "23fa1ebddcc7788d3bb99ab1cae09f8cccd9c16f5a3f6661393f050b08293299"
+      }
+    ],
+    "measure": [
+      {
+        "kernel": "6.6.142-0-virt",
+        "ald_agent_sha256": "23fa1ebddcc7788d3bb99ab1cae09f8cccd9c16f5a3f6661393f050b08293299"
+      }
+    ],
+    "linux-units": [
+      {
+        "kernel": "6.6.142-0-virt",
+        "ald_agent_sha256": null
+      }
+    ],
+    "registry": [
+      {
+        "kernel": "6.6.142-0-virt",
+        "ald_agent_sha256": null
+      }
+    ],
+    "identity": [
+      {
+        "kernel": "6.6.142-0-virt",
+        "ald_agent_sha256": null
+      }
+    ],
+    "parser": [
+      {
+        "kernel": "6.6.142-0-virt",
+        "ald_agent_sha256": "f2a227d757195a008e8f75dd91ba1931ad3269ebd136faadf220087ad27324d2"
+      }
+    ],
+    "probe": [
+      {
+        "kernel": "6.6.142-0-virt",
+        "ald_agent_sha256": null
+      }
+    ],
+    "matrix": [
+      {
+        "kernel": "6.6.142-0-virt",
+        "ald_agent_sha256": "f2a227d757195a008e8f75dd91ba1931ad3269ebd136faadf220087ad27324d2"
+      }
+    ],
+    "locations": [
+      {
+        "kernel": "6.6.142-0-virt",
+        "ald_agent_sha256": "23fa1ebddcc7788d3bb99ab1cae09f8cccd9c16f5a3f6661393f050b08293299"
+      }
+    ],
+    "guard": [
+      {
+        "kernel": "6.6.142-0-virt",
+        "ald_agent_sha256": "f2a227d757195a008e8f75dd91ba1931ad3269ebd136faadf220087ad27324d2"
+      }
+    ],
+    "control": [
+      {
+        "kernel": "6.6.142-0-virt",
+        "ald_agent_sha256": "f2a227d757195a008e8f75dd91ba1931ad3269ebd136faadf220087ad27324d2"
+      }
+    ],
+    "session": [
+      {
+        "kernel": "6.6.142-0-virt",
+        "ald_agent_sha256": "23fa1ebddcc7788d3bb99ab1cae09f8cccd9c16f5a3f6661393f050b08293299"
+      }
+    ],
+    "link": [
+      {
+        "kernel": "6.6.142-0-virt",
+        "ald_agent_sha256": "f2a227d757195a008e8f75dd91ba1931ad3269ebd136faadf220087ad27324d2"
+      }
+    ],
+    "stress": [
+      {
+        "kernel": "6.6.142-0-virt",
+        "ald_agent_sha256": "f2a227d757195a008e8f75dd91ba1931ad3269ebd136faadf220087ad27324d2"
+      }
+    ]
+  },
+  "sha256": {
+    "agent-observations.jsonl.gz": "a211f1a627ccf4a7577156fcefacfa8601fc8267a9dd61c24ae2bb961b2ab1cb",
+    "agent-timeline.jsonl.gz": "25bda43ba41423486e8ad8c7485ef11807f03f7b327f17b18c8c384319441f29",
+    "agent-variants.log.gz": "9b686d8d5f3a6cbff579fba55b71975abed7f6e270a69956e103b03ec26575b9",
+    "ald-control-plane.cdx.json.gz": "54323bce5c80fba9dcfdb95f4f02c5d90560f704205cf99aeeb75ab45983be3a",
+    "ald-ebpf.cdx.json.gz": "857ec28929c477bbeef140ed202b07cb0f8ca3e4952e331fa43cfc711d702c62",
+    "ald-trace.cdx.json.gz": "384ab9f668ee5b7a46574a69d999693160809273e9e252e0dfa0e210150cedc2",
+    "application-live-debugger.cdx.json.gz": "4e6e1458780147ccf402bc06829485ba47eca5ed14293d0c848b8fa10aae4f4d",
+    "application-summary.json": "7c73de577708fc9e0907b978c416782235261df3cdce6d3ad264b0da3d8d3ae5",
+    "application.jsonl.gz": "75a337135ea51ea94932175ebe682d2edb7752b28e271187338faeec2c4c26df",
+    "browser.log.gz": "c1ba53c5742c4ed8e386398a2f311280051f47161795bc6913b8077c6810b06d",
+    "builtins.log.gz": "0d10db547a9266fb2f7f6be0ba6d784119c8b2da1f5e02a81fcdfaaaaa49b78c",
+    "checksums.log.gz": "af5d3e825c40ba09e2613d9c0c8169af29b46b812555ddce3351dece30e7ccd5",
+    "control-plane-licenses.log.gz": "235f8dd92cb0280765cfc81748ebf5f569eba98259743e3517d1aa06ddf48e18",
+    "control-plane-rustsec.json.gz": "e0f79dce52bc352255dc3d7b250c301d0271427aa7ae446d65de03f131d3e1d4",
+    "control.log.gz": "bd17ff321574ba5157a637be09cccc247cd80bca1210e78ba751242ebe78297a",
+    "control_live.log.gz": "4550ca28e0c8bb36a980568fadb91f5107e81d3b626f8666ab44c0523d324ead",
+    "dashboard.log.gz": "cd2005a82adee8d186b38ed02005b679ef2604ca20ec0246179c89b55c4b6c76",
+    "guard.log.gz": "eb988d8d1ad59168698a1f042de5929cf2942a8dcabae59ceff8061e1816486f",
+    "identity.log.gz": "5cce5ce2c90b90f3bd2e86344107f912224518ec46b57a624faaadc6a009a8d9",
+    "kernel-truth.json": "e09f03fde2da32c13e3611092a8f9a77fe40cd384084eb187ea1c2f33e3db37f",
+    "link.log.gz": "184900a4bbc302fc1f8462908a3bf56abec26f170ee8a5b7450ffa6c2151406d",
+    "linux-units.log.gz": "093b0f9af1d345c45aaafb666f495d047422662518bc676c3bf26d3465e29c35",
+    "locations.log.gz": "56e370807c62794d911cec59679eb719b8a33f0eefc6b8a97df4b5cf9f66412f",
+    "matrix.log.gz": "1e010066a4e22ea2ab5c51740d6ee7676d7b77c4820fe49903ecdd9595b4c509",
+    "measure.log.gz": "1352bff299ea6c34e914f046d20f9e8525fcdf13b43c3446f4fc7f700d681e34",
+    "members.log.gz": "460620e7b72b9cfc8d6d55209a0cb37a14b484f53cc9eca49360e44d9df354ff",
+    "negative-replay.log.gz": "0b89e685e7214f1da56819bc7da3ea377014275ec99d688501e53a59882c85e8",
+    "npm.log.gz": "ceb4427b21ef377c44343399c638eae52c90e0eedd3f81e77794297c1a7cacad",
+    "parser.log.gz": "5cefc6c5bbcbdf995eb4bd451f0241a130412d8b91ec2d72f67b68d6fde9dd13",
+    "phase-one-supply.json": "374558fda42059e066d04af2748a5dd5a4093dbb0a6fd8262fccc18a8c29d792",
+    "phase-two-supply.json": "2536bc7f527d7d793f9c3d88b1242464a66805f5b34cea052da0927f6f19270b",
+    "probe.log.gz": "6ad068b336e03e10c2f9480fab6a817b5580919d75251c093affb03b504fa5f7",
+    "properties.log.gz": "e532eb605deeca5ed0e6d69743e16df4559282631067a06fb71512d592ad2f1b",
+    "registry.log.gz": "d5cc668685f7908d3435177da4bc1d51379c67e04911372ae9b8bb4eccea3642",
+    "session-parallel.log.gz": "e61a5bce020c4f6f8f0968fe2ff84bbf1ce626ec0a027fc779656777f82efa31",
+    "session.log.gz": "9580d2fa3bf087f3febe9a4c3edf28518cb3afccbc2fb6d7c6ba4feffafcd208",
+    "stress.log.gz": "6e0f0b66bd3e3230cfe2994bca0209b19a2cf8b242f6ace2d0127823cb796bb4",
+    "supply.log.gz": "f852e6f25b0c17046a31f7b2f924b777c056473bb4cd7fbf0a9223c7ff502920",
+    "trace-licenses.log.gz": "a1a575ee28d88c6181baff77a146cda02f6b9a719d9698ac8dad893c80473799",
+    "trace-rustsec.json.gz": "80e0bcb22baca1758bfd53f99d37af28ead7477a41cbdace28131190325e98a0",
+    "unit.log.gz": "30ccb793c3ca6b013d4bd2be5c87ea40d1d650a223213adec040dfb574da926b",
+    "web_live.log.gz": "3803a79ec4e15d028de9cc48f61eef2db4339aa17f6cf51d5650f217d0d306fe"
+  }
+}

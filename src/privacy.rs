@@ -25,6 +25,13 @@ pub enum FieldType<'a> {
     Unsigned(Width),
     Bool,
     /// Host-approved public literals. All other valid strings are masked.
+    Vector {
+        width: Width,
+        signed: bool,
+    },
+    Text {
+        public_literals: &'a [&'a str],
+    },
     CString {
         public_literals: &'a [&'a str],
     },
@@ -37,6 +44,7 @@ pub enum Sanitized {
     Redacted,
     Truncated,
     ReadFailed,
+    InvalidUtf8,
 }
 
 fn public_literal(text: &str, literals: &[&str]) -> bool {
@@ -61,7 +69,7 @@ fn public_literal(text: &str, literals: &[&str]) -> bool {
 }
 
 /// Default-deny check for policy field names (function or variable). Names are
-/// split into lowercase words at `_ : . - $`, digits and camelCase boundaries.
+/// split into lowercase words at `_ : . - $`, digits, camelCase boundaries and acronym-to-word transitions.
 /// Integers carry no content check, so the name is the only sensitivity signal.
 pub fn sensitive_name(name: &str) -> bool {
     // Substrings that are sensitive wherever they appear.
@@ -114,12 +122,17 @@ pub fn sensitive_name(name: &str) -> bool {
     }
     let mut words = Vec::new();
     let mut word = String::new();
-    let mut previous_lower = false;
-    for c in name.chars() {
-        if !c.is_ascii_alphabetic() || (c.is_ascii_uppercase() && previous_lower) {
+    let mut chars = name.chars().peekable();
+    let mut previous = ' ';
+    while let Some(c) = chars.next() {
+        let after_acronym =
+            previous.is_ascii_uppercase() && chars.peek().is_some_and(char::is_ascii_lowercase);
+        if !c.is_ascii_alphabetic()
+            || (c.is_ascii_uppercase() && (previous.is_ascii_lowercase() || after_acronym))
+        {
             words.push(std::mem::take(&mut word));
         }
-        previous_lower = c.is_ascii_lowercase();
+        previous = c;
         if c.is_ascii_alphabetic() {
             word.push(c.to_ascii_lowercase());
         }
@@ -130,6 +143,38 @@ pub fn sensitive_name(name: &str) -> bool {
 
 pub fn sanitize(field: FieldType<'_>, bytes: &[u8]) -> Sanitized {
     let value = match field {
+        FieldType::Text { public_literals } => {
+            if bytes.len() > 256 {
+                return Sanitized::Truncated;
+            }
+            let Ok(text) = std::str::from_utf8(bytes) else {
+                return Sanitized::InvalidUtf8;
+            };
+            if !public_literal(text, public_literals) {
+                return Sanitized::Redacted;
+            }
+            text.into()
+        }
+        FieldType::Vector { width, signed } => {
+            if !bytes.len().is_multiple_of(width.bytes()) || bytes.len() / width.bytes() > 16 {
+                return Sanitized::ReadFailed;
+            }
+            let mut values = Vec::new();
+            for chunk in bytes.chunks_exact(width.bytes()) {
+                let Sanitized::Captured(value) = sanitize(
+                    if signed {
+                        FieldType::Signed(width)
+                    } else {
+                        FieldType::Unsigned(width)
+                    },
+                    chunk,
+                ) else {
+                    return Sanitized::ReadFailed;
+                };
+                values.push(value);
+            }
+            values.into()
+        }
         FieldType::Bool => match bytes {
             [0] => false.into(),
             [1] => true.into(),
@@ -233,6 +278,29 @@ mod tests {
     }
 
     #[test]
+    fn rust_text_is_length_delimited_and_default_masked() {
+        let text = || FieldType::Text {
+            public_literals: &["ready"],
+        };
+        assert_eq!(
+            sanitize(text(), b"ready"),
+            Sanitized::Captured("ready".into())
+        );
+        assert_eq!(sanitize(text(), b"ready\0private"), Sanitized::Redacted);
+        assert_eq!(sanitize(text(), &[0xff]), Sanitized::InvalidUtf8);
+        assert_eq!(sanitize(text(), &[b'x'; 257]), Sanitized::Truncated);
+        assert_eq!(
+            sanitize(
+                FieldType::Text {
+                    public_literals: &[]
+                },
+                b"ready"
+            ),
+            Sanitized::Redacted
+        );
+    }
+
+    #[test]
     fn sensitive_names_are_denied_by_word_or_substring() {
         for name in [
             "password",
@@ -242,6 +310,8 @@ mod tests {
             "private_key",
             "session_id",
             "sessionCookie",
+            "HTTPSession",
+            "JWTHeader",
             "card_no",
             "cardNumber",
             "pin",
@@ -273,6 +343,7 @@ mod tests {
             "spin_count",
             "discard",
             "keyboard",
+            "HTTPKeyboard",
             "author",
             "passenger",
             "pending",

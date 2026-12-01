@@ -9,10 +9,25 @@ use std::{
 };
 
 async fn run() -> Result<(), String> {
-    let usage = "usage: ald register APPLICATION | resolve | inspect | status SESSION | cancel SESSION (resolve and inspect read JSON from stdin)";
+    let usage = "usage: ald probes | register APPLICATION | builtin APPLICATION http|sql|sync|future|future_terminal | resolve | inspect | status SESSION | cancel SESSION (resolve and inspect read JSON from stdin)";
     let mut args = env::args().skip(1);
     let op = args.next().ok_or(usage)?;
     let command = match op.as_str() {
+        "probes" if args.next().is_none() => {
+            println!("{}", application_live_debugger::builtin::Builtin::catalog());
+            return Ok(());
+        }
+        "builtin" => {
+            let application_id = args.next().ok_or(usage)?;
+            let probe =
+                serde_json::from_value(serde_json::Value::String(args.next().ok_or(usage)?))
+                    .map_err(|_| usage)?;
+            Command::Builtin(application_live_debugger::builtin::Activation {
+                application_id,
+                adapter_version: application_live_debugger::builtin::VERSION,
+                probe,
+            })
+        }
         "register" => Command::Register {
             application_id: args.next().ok_or(usage)?,
         },

@@ -1,0 +1,1 @@
+ald.fixture/1;u64;request=63:32[0=unknown];http=status:31:22,us:21:0;sql=query:31:30,us:29:0;sync=us:31:0;future=phase:31:29,us:28:0;phase=1:start,2:poll,3:ready,4:cancel;future_terminal=3:ready,4:cancel;query=1:pg_sleep_length_v1,2:pg_sleep_octet_length_v1

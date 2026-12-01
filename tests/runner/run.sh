@@ -5,7 +5,7 @@ repo=$(CDPATH='' cd -- "$runner_dir/../.." && pwd -P)
 if [ "$#" -gt 1 ]; then echo 'usage: run.sh [payload-directory]' >&2; exit 2; fi
 if [ "${ALD_RUNNER_MODE:-qemu}" = direct ]; then
     suite=${ALD_DIRECT_SUITE:-}
-    case "$suite" in trap_floor|benchmark) ;; *) echo "direct mode supports the trap_floor and benchmark suites" >&2; exit 2 ;; esac
+    case "$suite" in trap_floor|benchmark|session) ;; *) echo "direct mode supports trap_floor, benchmark and session" >&2; exit 2 ;; esac
     test "$#" -eq 1 || { echo "missing direct payload directory" >&2; exit 2; }
     payload=$(CDPATH='' cd -- "$1" && pwd -P)
     test "$payload" = "$repo/target/acceptance/$suite" || { echo "unexpected direct payload path" >&2; exit 2; }
@@ -49,6 +49,9 @@ tool() { "$@" 2>&1 | head -1 | tr '\t' ' ' || true; }
 case "${ALD_RUNNER_MODE:-qemu}" in
     direct)
         test "$(uname -s)/$(uname -m)" = Linux/x86_64 || { echo "direct mode requires Linux x86-64" >&2; exit 2; }
+        if [ "$suite" = session ]; then
+            case "$(uname -r):${ALD_RUNNER_CLASS:-}" in 6.6.*:dedicated) ;; *) echo "TTL verification requires dedicated Linux 6.6 x86-64" >&2; exit 2 ;; esac
+        fi
         mode=${ALD_PERFORMANCE_MODE:-release}
         case "$mode" in hosted|release) ;; *) echo "invalid performance mode" >&2; exit 2 ;; esac
         printf 'accelerator\tdirect\n' >> "$payload/ald-host.tsv"
@@ -68,7 +71,7 @@ case "${ALD_RUNNER_MODE:-qemu}" in
             stage "$repo/tests/acceptance/live.py" 0644
             stage "$repo/tests/acceptance/benchmark.py" 0644
             stage "$payload/ald-host.tsv" 0644
-            stage "$payload/toolchain.txt" 0644
+            if [ "$suite" != session ]; then stage "$payload/toolchain.txt" 0644; fi
             mkdir fixtures
             cd fixtures
             stage "$repo/fixtures/synchronous.rs" 0644
@@ -84,12 +87,20 @@ case "${ALD_RUNNER_MODE:-qemu}" in
                 stage "$payload/ald" 0755
                 stage "$payload/ald-ebpf" 0644
             fi
+            script="$suite.py"
+            if [ "$suite" = session ]; then
+                script=session_e2e.py
+                stage "$repo/tests/$script" 0644
+                stage "$payload/ald-mcp" 0755
+                stage "$payload/ald-types" 0755
+                stage "$payload/ald-types.ald-build.json" 0644
+            fi
             chmod 0755 "$workspace"
             findmnt -T "$workspace" -o TARGET,FSTYPE,OPTIONS
             stat -c "fixture uid=%u gid=%g mode=%a" ./ald-fixture
             python3 ./ald_env.py
             rc=0
-            ALD_PERFORMANCE_MODE="$mode" ALD_WARMUP_SECONDS="$5" timeout "$6" python3 -u "$suite.py" || rc=$?
+            ALD_PERFORMANCE_MODE="$mode" ALD_WARMUP_SECONDS="$5" timeout "$6" python3 -u "$script" || rc=$?
             echo "ALD_GUEST_EXIT=$rc"
             exit "$rc"
         ' sh "$payload" "$repo" "$suite" "$mode" "${ALD_WARMUP_SECONDS:-10}" "${ALD_TIMEOUT:-300}"
@@ -97,7 +108,12 @@ case "${ALD_RUNNER_MODE:-qemu}" in
     qemu) ;;
     *) echo "ALD_RUNNER_MODE must be direct or qemu" >&2; exit 2 ;;
 esac
-image=$(docker build -q -t ald-phase1-runner "$runner_dir")
+case "${ALD_GUEST_POSTGRES:-0}" in
+    0) image=ald-phase1-runner ;;
+    1) image=ald-phase2-runner ;;
+    *) echo "invalid ALD_GUEST_POSTGRES" >&2; exit 2 ;;
+esac
+docker build -q --build-arg "PHASE2_DB=${ALD_GUEST_POSTGRES:-0}" -t "$image" "$runner_dir" >/dev/null
 accel=${ALD_ACCEL:-auto}
 if [ "$accel" = auto ]; then
     accel=tcg

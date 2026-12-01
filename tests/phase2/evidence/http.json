@@ -1,0 +1,26 @@
+{
+  "requests": 1000,
+  "peak_concurrent": 100,
+  "statuses": {
+    "200": 986,
+    "500": 7,
+    "408": 7
+  },
+  "associated": 36569,
+  "unknown": 77,
+  "association_rate": 0.9978988156961196,
+  "lost": 0,
+  "loss_rate": 0,
+  "cross_request_mismatches": 0,
+  "verified_spans": 4000,
+  "transport": "TLS+HTTP/2, one connection",
+  "source_sha256": {
+    "trace/src/main.rs": "c8f77a4db7d89740a41a60949d265b62a3dfef670d4728a9897493eff1def472",
+    "trace/src/markers.rs": "5d0b910cc31331e17520398359aeabd5233c46872ed413a2465ada20d1299e68",
+    "trace/Cargo.lock": "815ddec7742acef4c33b785ba06a2a65f21b3472305a10c4732ea3a71747e14a",
+    "trace/tests/workload.py": "50de55822988735ef560caedbb7b155374d86fe461f27e3c1f0a51aaa9b85c64"
+  },
+  "executable_sha256": "ff239ba0c5874620ae22b3128f1fd3da4c4b674a77398f62a18cb7649cc64e88",
+  "raw_trace_sha256": "41bbe4010a89340cf9dfeb2a6628c01039b490f03ed0eeeae1468d82b11ebaf2",
+  "postgres_version": "postgres (PostgreSQL) 16.15 (Debian 16.15-1.pgdg13+2)"
+}

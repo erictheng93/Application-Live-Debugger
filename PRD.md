@@ -143,12 +143,20 @@ Phase 1 P1：`&str`（pointer + length，不使用 C 字串規則）、有限單
 | FR-201 | 多層 Struct / 指標鏈 | DWARF 解析成員位移與 pointer 解參照；在已知 fixture 精確讀取 `order.customer.id` 等核准欄位；不讀取相鄰未授權欄位。循環、NULL、溢位或超深路徑安全拒絕。 |
 | FR-202 | Rust 型別 | 支援巢狀 Struct、已驗證的 `&str`、`String`、有限 `Vec` 與已核准 reference/Box；依具體 Build 驗證 layout、長度、有效 UTF-8 與截斷。Option/Result、f32/f64 可列 P1，未驗證不宣稱支援。 |
 | FR-203 | Built-in Probe Registry | Aya 預編譯標準探針，含同步函式延遲、HTTP 延遲/狀態分佈、SQL 慢查詢時間。每個 adapter 公布版本、符號與前置條件；版本不匹配時拒絕啟用。 |
-| FR-204 | Async Context | Axum + Tokio + SQLx fixture 下區分 Future creation、poll、ready、取消及 wall-clock；以明確 context ID 或可證實的 OTel 關聯，不能以 TID 推斷 request。 |
+| FR-204 | Async Context | Axum + Tokio + SQLx fixture 下區分 Future creation、poll、ready、取消及 wall-clock；請求歸屬只使用應用明示的 request_id（可由已驗證的 OTel context 提供）。TID 可作為執行位置的中繼資料輸出至 `execution.thread_id`；產品、API 與 UI 不得以 TID 作為請求關聯鍵。缺少 request_id 時保留 unknown。 |
 | FR-205 | HTTP / SQL 診斷 | 同一 request 可串聯 handler 與 DB span；能識別測試注入的慢查詢。HTTP/2、多路復用、TLS、無 context 時不錯配；不能辨識則標示 unknown。預設僅 metadata、延遲、正規化查詢指紋，不讀取 body、headers、SQL 參數。 |
 | FR-206 | API 與 SSE | 版本化 REST/OpenAPI，提供應用、build、symbols、probe、session、audit；SSE 僅已授權脫敏資料，具事件序號、重連、drop/缺口提示及背壓。 |
 | FR-207 | Web Dashboard | Application/Process Explorer、Source Viewer、Variable Inspector、Request Timeline、Probe Manager、Audit；可選行、欄位、TTL，查閱結果、狀態與取消。UI 不能繞過 API 授權。 |
 | FR-208 | Symbol Registry | 上傳/註冊符號及 source revision；驗證 artifact digest/Build ID，限制檔案大小及解析資源；相符才可顯示 source/掛載。 |
 | FR-209 | 管理及整合 | RBAC、OIDC 或等效身份、稽核查詢、撤銷、事件保留；OTLP 可選整合，僅輸出已脫敏事件。 |
+
+Phase 2 的 Axum／Tokio／SQLx adapter 採用版本化 marker ABI。應用提供 request context、同步與 HTTP／SQL 耗時、HTTP 狀態及 Future 生命週期；Aya 從已驗證 build 的 marker 參數擷取這些量測。登錄時應驗證 ABI 描述與 build 身分。此模式需要應用埋點，應用端量測的準確度以獨立 fixture 真值檢驗。
+
+Marker 的高 32 位元保存應用提供的 request ID，0 表示 unknown。ID 在同一個目標程序生命週期內不得重用；本 fixture 耗盡 ID 時停止配置並回覆 HTTP 503。跨 session 的查詢仍須綁定 application、build 與程序身分。客戶端的驗收資料獨立於正式 marker 欄位。
+
+Phase 2 的 SQL 指紋表僅涵蓋本 fixture 已註冊的兩種 PostgreSQL 預備陳述式。應用回報陳述式代碼，agent 查表輸出指紋，未定義的代碼回報 `invalid_marker`。新查詢形狀需要新增受核准的對照與驗證案例；目前沒有通用 SQL 正規化器。
+
+FR-203–205 的關聯率、錯配、遺失與狀態分佈須以 agent 實際輸出對照客戶端回執計算，unknown、缺筆與重複需分別列示。每個 session 維持最多 100 筆。功能驗證可將 1,000 個請求分成十批，每批 100 並行並驗證實際重疊；NFR-03 仍使用規定的連續量測視窗。
 
 ### 5.1 內建探針優先序
 
@@ -264,6 +272,9 @@ Session：requested → validated → active → stopping → completed / failed
 | FR-107 同步回傳與展開（已決議） | x86-64 使用一般 uprobe 掛在入口及所有可證明的近端 ret。返回位址不被替換，panic 穿越 frame 時不產生正常返回事件。以執行緒和該次呼叫的堆疊位置配對 RAX 與耗時，有限 LRU 表回收未返回紀錄。對尾呼叫、無法確認的冷區段出口或非標準返回回覆明確錯誤。分支跳回入口時回覆 `unsupported_return_flow`，避免覆寫本次呼叫的起始時間。每個程序共五個配額，入口或行探針各計一個，回傳擷取固定計兩個（一次進入、一次正常返回）。每個函式最多支援 64 個返回點。 |
 | NFR-03 與 §7.1 事件上限衝突（已決議） | 原訂 1% 取樣於 1,000 hits/s 下 30 秒約產生 300 筆事件，超過單一 session 100 筆上限，session 約 10 秒即停止。決議：維持 100 筆上限，改以 0.25% 取樣率在單一 30 秒 session 內完成 29 秒量測（0.3% 時每組約 9% 機率因隨機波動耗盡額度）；每次命中的 trap 成本與取樣率無關，量測仍反映掛載開銷。 |
 | 敏感名稱一律拒絕（已決議） | 整數與布林值沒有內容可供檢查，名稱是唯一的敏感訊號；函式名稱也納入，因為 `verify_pin(value)` 這類參數名稱本身不含敏感字。決議：Phase 1 維持無例外拒絕，命中時整份政策載入失敗並於 stderr 指出該欄位；`cache_key`、`session_id`、`create_session` 等常見名稱因此無法核准，列為已知限制。需獨立核准的例外機制併入 FR-304（Phase 3），不在 Phase 1 以單一管理員旗標實作。 |
+| 相依授權清單（已決議） | 允許清單加入 BSD-3-Clause 與 ISC。兩者皆為寬鬆授權，與建議的專案授權 MIT OR Apache-2.0 相容；涉及的 ring、untrusted、rustls-webpki、subtle、matchit、simple_asn1 是 TLS、JWT 與 Axum 路由的基礎相依，沒有同等成熟的替代品。Copyleft 授權維持排除，新增其他授權類別須另行決議。發布二進位檔時須隨附第三方授權聲明（BSD-3-Clause 要求保留著作權聲明），列為發布檢查項目。 |
+| FR-304 HTTP 審批預覽（已決議） | 控制面的 `POST /api/v1/approvals/{actor}` 保留於 Phase 2 程式碼，預設停用：僅在 application 設定 `approval_reviewer` 時生效，未設定時行為與 Phase 2 相同。它不計入 Phase 2 驗收，也不代表 FR-304 完成；高風險腳本審批與敏感名稱例外仍屬 Phase 3。 |
+| NFR-03 判定規則（已決議） | 判定規則在量測前鎖定，不依結果調整。於專屬 vCPU 或實體 x86-64 Linux 6.6 直接執行 count-only 量測：若每次命中 < 5 µs，維持現行提議值並執行正式五組配對。若 ≥ 5 µs，表示該值低於 uprobe 本身的成本下限（GitHub-hosted 直接執行的參考值為中位數 5.86 µs），絕對上限改為「不高於同機 count-only 中位數的 1.5 倍」，相對門檻（CPU ≤ 5%、P95 ≤ 5%、P99 ≤ 10%）不變。量測完成前 Phase 1 與 Phase 2 標示為「功能驗證通過、未發布」；此項不阻擋合併，阻擋發布。 |
 | addr2line 未採用（已決議） | Resolver 需要逐列檢查 is_stmt、指令邊界與不連續 PC 範圍，直接使用 gimli 行號程式；addr2line 的查詢介面不提供這些資訊，故自必要函式庫移除。 |
 | 開源治理、SLO、資料保留 | 專案名稱、授權、支持矩陣、正式效能 SLO、維護者/審查人、保留政策待產品方確認。 |
 

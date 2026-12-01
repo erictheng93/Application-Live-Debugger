@@ -1,6 +1,6 @@
 use super::*;
 use aya::{
-    Ebpf,
+    Ebpf, EbpfLoader,
     maps::{Array, MapData, Queue, RingBuf},
     programs::{KProbe, RawTracePoint, UProbe},
 };
@@ -41,7 +41,12 @@ impl Session {
         let task = crate::kernel::task_layout()?;
         let mut wire = plan.wire(monotonic()?, task)?;
         let pid = NonZeroU32::new(plan.pid).ok_or("invalid_plan")?;
-        let mut bpf = Ebpf::load(object).map_err(|_| "load_object_failed")?;
+        let mut loader = EbpfLoader::new();
+        if plan.mode == Mode::BuiltinScalar {
+            // A full 100-event budget occupies 29,600 bytes with ring record headers.
+            loader.map_max_entries("EVENTS", 32 * 1024);
+        }
+        let mut bpf = loader.load(object).map_err(|_| "load_object_failed")?;
         let mut plans = Array::try_from(bpf.take_map("PLAN").ok_or("invalid_object")?)
             .map_err(|_| "invalid_object")?;
         plans.set(0, &wire, 0).map_err(|_| "map_failed")?;

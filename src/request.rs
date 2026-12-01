@@ -31,6 +31,30 @@ pub struct Inspect {
     #[serde(default = "default_budget")]
     #[schemars(range(min = 1, max = 100))]
     max_events: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_target: Option<ExpectedTarget>,
+}
+
+/// An optional, additional restriction on an existing host approval.
+#[derive(Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ExpectedTarget {
+    pub pid: u32,
+    pub boot_id: String,
+    pub start_time_ticks: u64,
+    pub build_id: String,
+    pub sha256: String,
+}
+
+#[cfg(target_os = "linux")]
+impl ExpectedTarget {
+    pub fn matches(&self, a: &crate::target::Approval) -> bool {
+        self.pid == a.pid
+            && self.boot_id == a.boot_id
+            && self.start_time_ticks == a.start_time_ticks
+            && self.build_id == a.artifact.build_id
+            && self.sha256 == a.artifact.sha256
+    }
 }
 
 const fn default_duration() -> u8 {

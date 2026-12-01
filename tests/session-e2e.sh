@@ -14,4 +14,4 @@ cp probe/target/bpfel-unknown-none/release/ald-ebpf tests/session_e2e.py tests/a
 tests/acceptance/build-fixture.sh fixtures/synchronous.rs "$payload/ald-fixture" 3 abort
 tests/acceptance/build-fixture.sh fixtures/types.rs "$payload/ald-types" 3 unwind
 echo 'python3 -u session_e2e.py' > "$payload/run"
-ALD_TIMEOUT="${ALD_TIMEOUT:-900}" tests/runner/run.sh "$payload"
+ALD_DIRECT_SUITE=session ALD_TIMEOUT="${ALD_TIMEOUT:-900}" tests/runner/run.sh "$payload"

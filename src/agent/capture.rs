@@ -22,6 +22,7 @@ pub(super) struct Capture {
     pub target: Arc<Target>,
     pub object: Arc<Vec<u8>>,
     pub resolution: Resolution,
+    pub builtin: Option<application_live_debugger::builtin::Builtin>,
     pub context: Value,
     pub seconds: u8,
     pub events: u8,
@@ -74,12 +75,14 @@ impl Live {
     }
     pub fn snapshot(&self) -> Result<Value> {
         let r = self.report.0.lock().map_err(|_| "agent_failed")?;
-        Ok(json!({
+        let mut snapshot = json!({
             "version": 1,
             "session_id": self.context["session_id"],
             "status": r.state,
             "reason": r.reason.map(wire_code),
             "application_id": self.context["application"],
+            "policy_id": self.context["policy"],
+            "approval_ref": self.context["approval_ref"],
             "function": self.context["function"],
             "variable": self.context["variable"],
             "type": self.type_name,
@@ -90,7 +93,19 @@ impl Live {
             "not_captured": not_captured(&r.events),
             "dropped": r.dropped,
             "probe_detached": r.detached,
-        }))
+        });
+        if self.context["builtin"] == "http" {
+            let mut statuses = std::collections::BTreeMap::<u64, usize>::new();
+            for status in r
+                .events
+                .iter()
+                .filter_map(|e| e["result"]["value"]["http_status"].as_u64())
+            {
+                *statuses.entry(status).or_default() += 1;
+            }
+            snapshot["sampled_http_status_counts"] = json!(statuses);
+        }
+        Ok(snapshot)
     }
     pub fn cancel(&self) -> Result<Value> {
         let mut r = self.report.0.lock().map_err(|_| "agent_failed")?;
@@ -119,7 +134,17 @@ impl Live {
     }
 }
 
-const NOT_CAPTURED: [&str; 4] = ["read_failed", "redacted", "truncated", "unmatched_return"];
+const NOT_CAPTURED: [&str; 9] = [
+    "invalid_marker",
+    "invalid_utf8",
+    "null_pointer",
+    "address_overflow",
+    "cycle",
+    "read_failed",
+    "redacted",
+    "truncated",
+    "unmatched_return",
+];
 
 fn status_count(events: &[Value], status: &str) -> u64 {
     events
@@ -132,7 +157,15 @@ fn status_count(events: &[Value], status: &str) -> u64 {
 fn not_captured(events: &[Value]) -> Value {
     NOT_CAPTURED
         .iter()
-        .map(|s| (s.to_string(), status_count(events, s).into()))
+        .filter_map(|s| {
+            let count = status_count(events, s);
+            (count != 0
+                || matches!(
+                    *s,
+                    "read_failed" | "redacted" | "truncated" | "unmatched_return"
+                ))
+            .then(|| (s.to_string(), count.into()))
+        })
         .collect::<serde_json::Map<_, _>>()
         .into()
 }
@@ -141,6 +174,28 @@ pub(super) fn start(job: Capture) -> Result<Live> {
     let spec = &job.resolution;
     let mode = if job.returns {
         Mode::Return
+    } else if let Some(plan) = &spec.members {
+        let mut links = [0; 3];
+        links
+            .get_mut(..plan.links.len())
+            .ok_or("invalid_plan")?
+            .copy_from_slice(&plan.links);
+        let sequence = match spec.value_type {
+            ValueType::RustString => ald_probe::Sequence::Text,
+            ValueType::SignedVec | ValueType::UnsignedVec => ald_probe::Sequence::Vector,
+            _ => ald_probe::Sequence::Scalar,
+        };
+        Mode::Member {
+            links,
+            count: plan.links.len() as u8,
+            offset: plan.offset,
+            sequence,
+            data_offset: plan.data_offset,
+            length_offset: plan.length_offset,
+            capacity_offset: plan.capacity_offset,
+        }
+    } else if job.builtin.is_some() {
+        Mode::BuiltinScalar
     } else if spec.value_type == ValueType::CString {
         Mode::CString
     } else {
@@ -257,19 +312,41 @@ fn drain(session: &mut Session, job: &Capture, report: &Shared) -> Result<()> {
                     ValueType::Bool => FieldType::Bool,
                     ValueType::Signed => FieldType::Signed(width),
                     ValueType::Unsigned => FieldType::Unsigned(width),
+                    ValueType::RustString => FieldType::Text {
+                        public_literals: &strings,
+                    },
+                    ValueType::SignedVec | ValueType::UnsignedVec => FieldType::Vector {
+                        width,
+                        signed: job.resolution.value_type == ValueType::SignedVec,
+                    },
                     ValueType::CString => FieldType::CString {
                         public_literals: &strings,
                     },
                 };
-                serde_json::to_value(sanitize(ty, &raw.data[..raw.len.into()]))
+                let value_len = if job.builtin.is_some() {
+                    8
+                } else {
+                    usize::from(raw.len)
+                };
+                serde_json::to_value(sanitize(ty, &raw.data[..value_len]))
                     .map_err(|_| "invalid_event")?
             }
             ald_probe::READ_FAILED => json!(Sanitized::ReadFailed),
             ald_probe::TRUNCATED => json!(Sanitized::Truncated),
+            ald_probe::NULL_POINTER => json!({"status":"null_pointer"}),
+            ald_probe::CYCLE => json!({"status":"cycle"}),
+            ald_probe::ADDRESS_OVERFLOW => json!({"status":"address_overflow"}),
             ald_probe::UNMATCHED => json!({"status":"unmatched_return"}),
             _ => return Err("invalid_event"),
         };
-        events.push(json!({
+        let payload = match (job.builtin, payload["value"].as_u64()) {
+            (Some(probe), Some(word)) => match probe.decode(word) {
+                Some(value) => json!({"status":"captured", "value": value}),
+                None => json!({"status":"invalid_marker"}),
+            },
+            _ => payload,
+        };
+        let mut event = json!({
             "session_id": job.id,
             "build_id": job.context["build_id"],
             "application_id": job.context["application"],
@@ -279,7 +356,11 @@ fn drain(session: &mut Session, job: &Capture, report: &Shared) -> Result<()> {
             "timestamp_ns": raw.timestamp_ns,
             "duration_ns": raw.duration_ns,
             "result": payload,
-        }));
+        });
+        if job.builtin.is_some() && raw.status == ald_probe::CAPTURED {
+            event["execution"] = json!({ "thread_id": raw.marker_tid() });
+        }
+        events.push(event);
     }
     if !events.is_empty() {
         job.target.revalidate()?;

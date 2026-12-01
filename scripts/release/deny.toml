@@ -12,7 +12,9 @@ allow-wildcard-paths = true
 highlight = "all"
 
 [licenses]
-allow = ["Apache-2.0", "MIT", "Unicode-3.0", "Zlib"]
+# BSD-3-Clause and ISC are permissive; they were admitted for the Phase 2 TLS, JWT
+# and routing dependencies (PRD §9.2). Copyleft licences stay excluded.
+allow = ["Apache-2.0", "BSD-3-Clause", "ISC", "MIT", "Unicode-3.0", "Zlib"]
 confidence-threshold = 0.93
 
 [licenses.private]

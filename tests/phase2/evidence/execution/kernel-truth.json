@@ -1,0 +1,61 @@
+{
+  "agent_output_bytes": 0,
+  "associated": 3950,
+  "association_rate": 0.9899749373433584,
+  "by_probe": {
+    "future_terminal": {
+      "associated": 990,
+      "unknown": 10
+    },
+    "http": {
+      "associated": 990,
+      "unknown": 10
+    },
+    "sql": {
+      "associated": 980,
+      "unknown": 10
+    },
+    "sync": {
+      "associated": 990,
+      "unknown": 10
+    }
+  },
+  "cross_request_mismatches": 0,
+  "duplicates": 0,
+  "fingerprints": {
+    "pg_sleep_length_v1": 500,
+    "pg_sleep_octet_length_v1": 490
+  },
+  "fixture_drops": 0,
+  "kernel_drops": 0,
+  "loss_rate": 0.0,
+  "mismatches": 0,
+  "missing": 0,
+  "not_captured": 0,
+  "peak_concurrent": 100,
+  "requests": 1000,
+  "slow_receipt": {
+    "http_status": 200,
+    "query_fingerprint": "pg_sleep_length_v1",
+    "request_id": 38,
+    "sequence": 1
+  },
+  "span_id_source": "(agent session_id << 8) | first event ordinal for request, or event ordinal if unknown",
+  "started_at": 1796091609,
+  "statuses": {
+    "200": 980,
+    "408": 10,
+    "500": 10
+  },
+  "thread_spread": {
+    "known_requests": 990,
+    "multi_thread_rate": 1.0,
+    "multi_thread_requests": 990,
+    "unknown_requests": 10
+  },
+  "timeline_rows": 3997,
+  "transport": "TLS + HTTP/2, one multiplexed connection per batch",
+  "unexpected": 0,
+  "unknown": 40,
+  "timeline_sha256": "3f001baf7d9e32b6d6d36c885c710aa92ffb508acf19eddee2dd316b6abcee56"
+}

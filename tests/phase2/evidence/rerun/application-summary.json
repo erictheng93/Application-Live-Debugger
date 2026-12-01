@@ -1,0 +1,18 @@
+{
+  "source": "application fixture",
+  "requests": 1000,
+  "peak_concurrent": 100,
+  "statuses": {
+    "200": 986,
+    "500": 7,
+    "408": 7
+  },
+  "associated": 36611,
+  "unknown": 77,
+  "association_rate": 0.9979012211077192,
+  "lost": 0,
+  "loss_rate": 0.0,
+  "cross_request_mismatches": 0,
+  "verified_spans": 4000,
+  "transport": "TLS+HTTP/2, one connection"
+}
