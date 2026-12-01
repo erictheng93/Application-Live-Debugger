@@ -69,7 +69,7 @@ fn public_literal(text: &str, literals: &[&str]) -> bool {
 }
 
 /// Default-deny check for policy field names (function or variable). Names are
-/// split into lowercase words at `_ : . - $`, digits and camelCase boundaries.
+/// split into lowercase words at `_ : . - $`, digits, camelCase boundaries and acronym-to-word transitions.
 /// Integers carry no content check, so the name is the only sensitivity signal.
 pub fn sensitive_name(name: &str) -> bool {
     // Substrings that are sensitive wherever they appear.
@@ -122,12 +122,17 @@ pub fn sensitive_name(name: &str) -> bool {
     }
     let mut words = Vec::new();
     let mut word = String::new();
-    let mut previous_lower = false;
-    for c in name.chars() {
-        if !c.is_ascii_alphabetic() || (c.is_ascii_uppercase() && previous_lower) {
+    let mut chars = name.chars().peekable();
+    let mut previous = ' ';
+    while let Some(c) = chars.next() {
+        let after_acronym =
+            previous.is_ascii_uppercase() && chars.peek().is_some_and(char::is_ascii_lowercase);
+        if !c.is_ascii_alphabetic()
+            || (c.is_ascii_uppercase() && (previous.is_ascii_lowercase() || after_acronym))
+        {
             words.push(std::mem::take(&mut word));
         }
-        previous_lower = c.is_ascii_lowercase();
+        previous = c;
         if c.is_ascii_alphabetic() {
             word.push(c.to_ascii_lowercase());
         }
@@ -305,6 +310,8 @@ mod tests {
             "private_key",
             "session_id",
             "sessionCookie",
+            "HTTPSession",
+            "JWTHeader",
             "card_no",
             "cardNumber",
             "pin",
@@ -336,6 +343,7 @@ mod tests {
             "spin_count",
             "discard",
             "keyboard",
+            "HTTPKeyboard",
             "author",
             "passenger",
             "pending",
