@@ -120,3 +120,9 @@ python3 tests/phase2/negative_replay.py target/phase2/review/agent-observations.
 內建探針以 `execution.thread_id` 回報該次命中的 Linux 執行緒。請求身分只取應用提供的 `request_id`。Dashboard 可在單筆擷取事件或 Timeline 事件展開「執行緒」，unknown 保留原狀。既有 SQLite session 快照在讀取時轉成新版結構；沒有執行緒資訊的舊封存不補值。
 
 跨執行緒比例只使用 1,000 個主要請求的 agent 事件。分母為至少觀測到一筆非空 request ID 的不同請求數；分子為其中實際觀測到至少兩個不同 TID 的請求數。比對器先以 request ID 分組，再計算組內不同的執行緒；unknown 與另外兩個 Future 生命週期案例分開列示。
+
+**實測結果：990／990（100%）**。在提交 `aaa1680` 的 Linux 6.6.142 客體上，十批各 100 個 TLS／HTTP/2 並行請求中，990 個有明示 request ID，每個都在至少兩條執行緒上留下 agent 事件。另 10 個請求共產生 40 筆 unknown 事件；它們的跨執行緒狀態無法從產品事件判定。以全部 1,000 個請求計，已證實跨執行緒的比例至少為 99%。3,990 筆預期終止事件全部收到，錯配、缺筆、重複及核心 drop 均為 0。Chromium 已核對展開的慢查詢事件與同次封存內的執行緒相符。[結果與分母](../tests/phase2/evidence/execution/kernel-truth.json) · [原始快照及客戶端回執](../tests/phase2/evidence/execution/agent-observations.jsonl.gz) · [驗證檔案與雜湊](../tests/phase2/evidence/execution/manifest.json)
+
+```sh
+python3 tests/phase2/web_truth.py tests/phase2/evidence/execution/web-live.log.gz target/phase2/execution-replay
+```
