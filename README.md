@@ -1,7 +1,7 @@
 # Application Live Debugger
 
 **目前狀態：Phase 1 與 Phase 2 的功能驗證已通過，發布門檻仍未通過。**
-NFR-03 效能仍待專屬 Linux 主機量測，Phase 2 的相依套件授權問題也待解決。目前建議只在測試環境使用。[Phase 1 驗收紀錄](docs/phase-1-acceptance.md) · [Phase 2 驗收紀錄](docs/phase-2-acceptance.md) · [發布門檻（PRD §9）](PRD.md)
+NFR-03 效能仍待專屬 Linux 主機量測，量測完成前不視為已發布。目前建議只在測試環境使用。[Phase 1 驗收紀錄](docs/phase-1-acceptance.md) · [Phase 2 驗收紀錄](docs/phase-2-acceptance.md) · [發布門檻（PRD §9）](PRD.md)
 
 Application Live Debugger 讓開發與維運人員不用重啟或修改程式碼，就能讀取執行中的 Rust 程式在指定原始碼行的變數值。每次擷取都必須事先核准目標與欄位，並設有時限、留下稽核紀錄。
 

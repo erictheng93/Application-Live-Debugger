@@ -1,8 +1,8 @@
 # Phase 2 稽核紀錄
 
-2026-12-01。Phase 2 功能修復已可複核，正式發布仍受效能與授權門檻阻擋。[最新 ABI 驗證與待驗項目](#6-複核後的決策與待驗項目) · [前次功能驗收證據](#5-修復後複驗2026-12-01)
+2026-12-01。Phase 2 功能驗證與相依授權掃描已在 CI 通過（提交 `0116a27`），正式發布仍受 NFR-03 效能門檻阻擋。[最新 ABI 驗證與待驗項目](#6-複核後的決策與待驗項目) · [前次功能驗收證據](#5-修復後複驗2026-12-01)
 
-第 1–4 節保留 2026-11-30 修正前的歷史結果。依 PRD §9，發布門檻仍開啟。現有環境為 Apple Silicon macOS、Docker 與 QEMU TCG 的 x86-64 Linux 6.6.142 客體，正式 NFR-03 需要專屬 Linux 6.6 x86-64 runner。專案負責人決定保留既有相依授權清單，將掃描結果列入稽核。
+第 1–5 節保留當時的歷史結果，其中關於授權拒絕與授權門檻的敘述已由第 6 節的決議取代。依 PRD §9，發布門檻仍開啟。現有環境為 Apple Silicon macOS、Docker 與 QEMU TCG 的 x86-64 Linux 6.6.142 客體，正式 NFR-03 需要專屬 Linux 6.6 x86-64 runner。專案負責人決定保留既有相依授權清單，將掃描結果列入稽核。
 
 ## 1. 功能與證據
 
@@ -100,9 +100,11 @@ ALD_RUNNER_CLASS=dedicated ALD_RUNNER_MODE=direct tests/session-e2e.sh
 python3 tests/phase2/negative_replay.py tests/phase2/evidence/rerun/agent-observations.jsonl.gz
 ```
 
-**Phase 3 待審**。本分支保留選用的 `POST /api/v1/approvals/{actor}`。請將雙人核准、一次性消耗與撤銷列為 FR-304 的獨立稽核；Phase 2 功能通過不代表此路由或完整 FR-304 通過。專項測試、HTTP 契約及 agent socket 的授權邊界見[控制面審批說明](../control-plane/README.md#phase-3-fr-304-人工審批待獨立稽核)。
+**FR-304 審批預覽**（已決議，[PRD §9.2](../PRD.md)）。選用的 `POST /api/v1/approvals/{actor}` 保留於程式碼，僅在 application 設定 `approval_reviewer` 時生效，未設定時行為與 Phase 2 相同。Phase 2 功能通過不代表此路由或完整 FR-304 通過；高風險腳本審批與敏感名稱例外屬 Phase 3。專項測試、HTTP 契約及 agent socket 的授權邊界見[控制面審批說明](../control-plane/README.md#phase-3-fr-304-人工審批待獨立稽核)。
 
-**相依授權**。依目前授權決策保留清單，繼續以 Phase 2 CI 的非零狀態揭露拒絕。六個受影響套件中，`matchit` 由兩個 crate 的 Axum 路由引入；trace 的 Rustls 路徑引入 `subtle`、`ring`、`untrusted`、`rustls-webpki`，control-plane 的 JWT 路徑引入 `ring`、`untrusted`、`simple_asn1`。替換方案須重驗既有 TLS／HTTP/2、路由與 JWT 授權契約，並以 `scripts/release/supply-chain.sh phase-two` 通過為關閉條件。
+**NFR-03 判定規則**（已決議，[PRD §9.2](../PRD.md)）。規則於量測前鎖定：專屬主機的 count-only 每次命中 < 5 µs 時維持現行提議值；≥ 5 µs 時絕對上限改為同機 count-only 中位數的 1.5 倍，相對門檻不變。量測完成前 Phase 1 與 Phase 2 標示為「功能驗證通過、未發布」。
+
+**相依授權**（已決議，[PRD §9.2](../PRD.md)）。允許清單加入 BSD-3-Clause 與 ISC，copyleft 授權維持排除。六個受影響套件為 Axum 路由的 `matchit`，Rustls 路徑的 `subtle`、`ring`、`untrusted`、`rustls-webpki`，以及 JWT 路徑的 `ring`、`untrusted`、`simple_asn1`。提交 `0116a27` 的 Phase 1 與 Phase 2 CI 均通過 `scripts/release/supply-chain.sh`，此門檻關閉。發布二進位檔時須隨附第三方授權聲明，列為發布檢查項目。
 
 **Marker ABI**。v1 的高 32 位元全部用於 request ID，0 表示 unknown。fixture 在同一程序內最多配置 4,294,967,295 個 ID；耗盡後回覆 503。已封存的測試資料仍可重播。舊版已編譯 ELF 會因描述不符而被拒絕，須重建並重新核准。新測試在回執保存每次 marker 呼叫前後的單調時鐘及對應耗時，以原生 TID、agent 時戳與耗時選出唯一一個同步呼叫的回執，再核對 request ID。TID 只核對當次 marker 呼叫所屬執行緒；跨 worker 的 request 關聯仍取決於明示 context。無法唯一比對時驗證失敗。此時間紀錄只在 fixture 稽核模式啟用。
 
