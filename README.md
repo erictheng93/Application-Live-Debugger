@@ -7,10 +7,10 @@ Application Live Debugger 讓開發與維運人員不用重啟或修改程式碼
 
 ## 支援範圍與限制
 
-- 目標平台限 little-endian x86-64、Linux 6.6，目標程式須為保留完整 DWARF 的單一 ELF。
+- 目標程式須為 little-endian x86-64、保留完整 DWARF 的單一 ELF。驗收基線為 Linux 6.6 LTS。探針的核心版本檢查接受 6.6 系列的 6.6.35 起，或 Linux 6.10 以上，另須通過 BTF 配置檢查。[探針執行條件](probe/README.md)
 - 每個 session 最多擷取 100 筆事件、最長 30 秒，先達到任一上限即停止。
-- 內建 HTTP 與 SQL 探針需要應用程式事先埋入對應的 marker。
-- 變數擷取不支援 `Option`、`Result` 與浮點數。
+- 五個內建探針（`http`、`sql`、`sync`、`future`、`future_terminal`）都需要應用程式事先埋入對應的 marker。
+- 支援 8、16、32、64 位元的有號與無號整數、布林、C 字串、Rust `String`／`&str`，以及元素寬度為 16、32 或 64 位元的整數 `Vec`（最多 16 個元素）。字串須經逐欄位授權才會顯示內容。
 
 ## 系統架構
 
@@ -59,7 +59,18 @@ ald status SESSION_ID
 ald cancel SESSION_ID
 ```
 
-用 `inspect` 回傳的 `session_id` 取代 `SESSION_ID`。用 `status` 查詢快照，或用 `cancel` 提前停止擷取。以下節錄自驗收時的 `ald status` 回覆：探針擷取滿 100 筆後已卸載，過程中沒有遺失事件。[原始快照](tests/phase2/evidence/execution/agent-observations.jsonl.gz)
+用 `inspect` 回傳的 `session_id` 取代 `SESSION_ID`。用 `status` 查詢快照，或用 `cancel` 提前停止擷取。
+
+Phase 2 可用 `ald probes` 查看內建探針及其 marker。以已埋點並核准 HTTP 探針的 `orders` 應用為例，啟動後同樣用 session ID 查詢結果。[Web fixture 與探針授權設定](trace/README.md)
+
+```sh
+ald probes
+ald register orders
+ald builtin orders http
+ald status SESSION_ID
+```
+
+以下節錄自測試應用 `fixture` 的內建 HTTP 探針驗收。這次 `ald status` 顯示探針擷取滿 100 筆後已卸載，過程中沒有遺失事件。[原始快照](tests/phase2/evidence/execution/agent-observations.jsonl.gz)
 
 ```json
 {
@@ -70,15 +81,6 @@ ald cancel SESSION_ID
   "dropped": 0,
   "probe_detached": true
 }
-```
-
-Phase 2 可用 `ald probes` 查看內建探針及其 marker。以已埋點並核准 HTTP 探針的 `orders` 應用為例，啟動後同樣用 session ID 查詢結果。[Web fixture 與探針授權設定](trace/README.md)
-
-```sh
-ald probes
-ald register orders
-ald builtin orders http
-ald status SESSION_ID
 ```
 
 MCP 用戶端透過 stdio 啟動 `ald-mcp`，可呼叫 `inspect_variable`、`session_status`、`cancel_session`。CLI 與 MCP 預設連線至 `/run/ald/agent.sock`，測試可設 `ALD_SOCKET`。
