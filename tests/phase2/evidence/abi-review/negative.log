@@ -1,0 +1,5 @@
+swapped request IDs rejected (cross_request_mismatches=2)
+constant SQL fingerprint rejected (mismatches=500)
+deleted event rejected (missing=1)
+duplicate event rejected (duplicates=1)
+private capture field rejected (private data in capture surface)

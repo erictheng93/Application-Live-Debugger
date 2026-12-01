@@ -1,0 +1,13 @@
+✔ browser capture through the HTTP service, cancellation, TTL after disconnect and viewer isolation (5727.70175ms)
+ℹ Matched client receipt 53 to captured HTTP and SQL at 301194 µs
+ℹ tests 1
+ℹ suites 0
+ℹ pass 1
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 5896.323416
+HTTP, signed JWT RBAC, actor/app isolation, approved build binding, bounded SSE/replay, audit retention, revocation, OTLP and canary checks passed
+Registry: preseeded test registry (Linux parser not exercised)
+Phase 3 FR-304 HTTP: roles, plan digest, expiry, replacement, one concurrent attach, audit and reviewer revocation passed

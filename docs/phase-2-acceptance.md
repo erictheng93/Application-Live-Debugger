@@ -1,6 +1,6 @@
 # Phase 2 稽核紀錄
 
-2026-12-01。Phase 2 功能修復已可複核，正式發布仍受效能與授權門檻阻擋。[修復後的真實探針結果與重播入口](#5-修復後複驗2026-12-01)
+2026-12-01。Phase 2 功能修復已可複核，正式發布仍受效能與授權門檻阻擋。[最新 ABI 驗證與待驗項目](#6-複核後的決策與待驗項目) · [前次功能驗收證據](#5-修復後複驗2026-12-01)
 
 第 1–4 節保留 2026-11-30 修正前的歷史結果。依 PRD §9，發布門檻仍開啟。現有環境為 Apple Silicon macOS、Docker 與 QEMU TCG 的 x86-64 Linux 6.6.142 客體，正式 NFR-03 需要專屬 Linux 6.6 x86-64 runner。專案負責人決定保留既有相依授權清單，將掃描結果列入稽核。
 
@@ -105,3 +105,12 @@ python3 tests/phase2/negative_replay.py tests/phase2/evidence/rerun/agent-observ
 **相依授權**。依目前授權決策保留清單，繼續以 Phase 2 CI 的非零狀態揭露拒絕。六個受影響套件中，`matchit` 由兩個 crate 的 Axum 路由引入；trace 的 Rustls 路徑引入 `subtle`、`ring`、`untrusted`、`rustls-webpki`，control-plane 的 JWT 路徑引入 `ring`、`untrusted`、`simple_asn1`。替換方案須重驗既有 TLS／HTTP/2、路由與 JWT 授權契約，並以 `scripts/release/supply-chain.sh phase-two` 通過為關閉條件。
 
 **Marker ABI**。v1 的高 32 位元全部用於 request ID，0 表示 unknown。fixture 在同一程序內最多配置 4,294,967,295 個 ID；耗盡後回覆 503。已封存的測試資料仍可重播。舊版已編譯 ELF 會因描述不符而被拒絕，須重建並重新核准。新測試在回執保存每次 marker 呼叫前後的單調時鐘及對應耗時，以原生 TID、agent 時戳與耗時選出唯一一個同步呼叫的回執，再核對 request ID。TID 只核對當次 marker 呼叫所屬執行緒；跨 worker 的 request 關聯仍取決於明示 context。無法唯一比對時驗證失敗。此時間紀錄只在 fixture 稽核模式啟用。
+
+**本輪證據**。乾淨提交 `30534d6` 的 Linux 6.6.142 客體測得峰值 100 並行，1,000 個請求的 3,990 筆預期終止事件全數收到，3,950 筆正確關聯、40 筆 unknown；錯配、缺筆、重複、核心 drop 都為 0。Web、內建探針、核心及 session 客體套件均回傳 0。單獨執行的 30 秒 TTL 測得 0.643 秒卸載確認延遲；專屬硬體的並行負載複驗仍開放。Chromium 以本輪封存查到 request 53 的 HTTP 200 與 301,194 µs SQL。FR-304 的獨立 HTTP 測試通過，使用真實 JWT 與 SQLite、模擬 agent socket。四個 Rust workspace 的 fmt、clippy 及測試均通過。本輪沒有新增正式 NFR-03 量測。[證據與 SHA-256](../tests/phase2/evidence/abi-review/manifest.json) · [新版關聯摘要](../tests/phase2/evidence/abi-review/kernel-truth.json) · [五項負向測試結果](../tests/phase2/evidence/abi-review/negative.log)
+
+重播新版 ABI 與並行擷取的原始紀錄：
+
+```sh
+python3 tests/phase2/web_truth.py tests/phase2/evidence/abi-review/web-live.log.gz target/phase2/review
+python3 tests/phase2/negative_replay.py target/phase2/review/agent-observations.jsonl.gz
+```
