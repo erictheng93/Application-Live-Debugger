@@ -229,7 +229,13 @@ fn member(plan: &WirePlan, regs: *const pt_regs, data: &mut [u8; 256]) -> Result
 }
 
 #[inline(always)]
-fn emit(plan: &WirePlan, regs: *const pt_regs, duration: Option<u64>, now: u64) -> Option<()> {
+fn emit(
+    plan: &WirePlan,
+    regs: *const pt_regs,
+    duration: Option<u64>,
+    now: u64,
+    tid: u32,
+) -> Option<()> {
     // A successful pop atomically consumes one host-approved ticket across all CPUs.
     let ticket = TICKETS.pop().ok()??;
     if ticket >= u32::from(plan.max_events) {
@@ -285,7 +291,12 @@ fn emit(plan: &WirePlan, regs: *const pt_regs, duration: Option<u64>, now: u64) 
             _ => 0,
         };
         event.data[..8].copy_from_slice(&bits.to_le_bytes());
-        event.len = u16::from(plan.width);
+        if plan.builtin_tid == 1 {
+            event.data[8..12].copy_from_slice(&tid.to_le_bytes());
+            event.len = 12;
+        } else {
+            event.len = u16::from(plan.width);
+        }
         event.status = CAPTURED;
     }
     if event.status != CAPTURED {
@@ -315,7 +326,7 @@ pub fn observe(ctx: ProbeContext) -> u32 {
                     let _ = CALLS.remove(&key);
                 }
             } else {
-                let _ = emit(plan, ctx.regs, None, now);
+                let _ = emit(plan, ctx.regs, None, now, thread as u32);
             }
         }
     }
@@ -338,7 +349,7 @@ pub fn observe_exit(ctx: ProbeContext) -> u32 {
                 now.checked_sub(start)
             });
             if sampled(plan) {
-                let _ = emit(plan, ctx.regs, duration, now);
+                let _ = emit(plan, ctx.regs, duration, now, thread as u32);
             }
         }
     }

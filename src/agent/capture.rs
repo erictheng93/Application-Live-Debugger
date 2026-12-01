@@ -323,7 +323,12 @@ fn drain(session: &mut Session, job: &Capture, report: &Shared) -> Result<()> {
                         public_literals: &strings,
                     },
                 };
-                serde_json::to_value(sanitize(ty, &raw.data[..raw.len.into()]))
+                let value_len = if job.builtin.is_some() {
+                    8
+                } else {
+                    usize::from(raw.len)
+                };
+                serde_json::to_value(sanitize(ty, &raw.data[..value_len]))
                     .map_err(|_| "invalid_event")?
             }
             ald_probe::READ_FAILED => json!(Sanitized::ReadFailed),
@@ -341,7 +346,7 @@ fn drain(session: &mut Session, job: &Capture, report: &Shared) -> Result<()> {
             },
             _ => payload,
         };
-        events.push(json!({
+        let mut event = json!({
             "session_id": job.id,
             "build_id": job.context["build_id"],
             "application_id": job.context["application"],
@@ -351,7 +356,11 @@ fn drain(session: &mut Session, job: &Capture, report: &Shared) -> Result<()> {
             "timestamp_ns": raw.timestamp_ns,
             "duration_ns": raw.duration_ns,
             "result": payload,
-        }));
+        });
+        if job.builtin.is_some() && raw.status == ald_probe::CAPTURED {
+            event["thread_id"] = json!(raw.marker_tid());
+        }
+        events.push(event);
     }
     if !events.is_empty() {
         job.target.revalidate()?;

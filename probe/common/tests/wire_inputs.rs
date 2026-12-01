@@ -56,7 +56,7 @@ fn mutated_plans_and_events_enforce_wire_limits() {
         );
         assert_eq!(
             WirePlan {
-                reserved: [v; 5],
+                reserved: [v; 4],
                 ..scalar
             }
             .valid(),
@@ -87,6 +87,34 @@ fn mutated_plans_and_events_enforce_wire_limits() {
         len: 1,
         data: [0; 256],
     };
+    let builtin = WirePlan {
+        builtin_tid: 1,
+        ..scalar
+    };
+    assert!(builtin.valid());
+    assert!(
+        !WirePlan {
+            builtin_tid: 2,
+            ..scalar
+        }
+        .valid()
+    );
+    assert!(
+        !WirePlan {
+            width: 4,
+            ..builtin
+        }
+        .valid()
+    );
+    let mut marker = RawEvent { len: 12, ..event };
+    assert!(!marker.valid(&builtin));
+    marker.data[8..12].copy_from_slice(&42u32.to_le_bytes());
+    assert_eq!(marker.marker_tid(), 42);
+    assert!(marker.valid(&builtin));
+    assert!(!marker.valid(&scalar));
+    assert!(!RawEvent { len: 8, ..marker }.valid(&builtin));
+    marker.data[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(!marker.valid(&builtin));
     for len in 0..=u16::MAX {
         let mut data = [0; 256];
         if let Some(text) = data.get_mut(..usize::from(len).saturating_sub(1)) {

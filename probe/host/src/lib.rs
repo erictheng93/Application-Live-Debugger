@@ -107,7 +107,7 @@ impl Plan<'_> {
                     Sequence::Vector => VECTOR,
                 },
             },
-            reserved: [0; 5],
+            builtin_tid: u8::from(self.mode == Mode::BuiltinScalar),
             start_ticks: self.start_time_ticks,
             leader_offset: task.leader,
             start_offset: task.start,

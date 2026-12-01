@@ -80,6 +80,7 @@ use markers::{ald_future_terminal_v1, ald_future_v1, ald_http_v1, ald_sql_v1, al
 
 #[derive(Serialize)]
 struct MarkerWindow {
+    thread_id: u32,
     probe: &'static str,
     elapsed_us: u64,
     before_ns: u64,
@@ -127,6 +128,10 @@ impl Span {
             f(word);
             return;
         };
+        #[cfg(target_os = "linux")]
+        let thread_id = unsafe { libc::gettid() } as u32;
+        #[cfg(not(target_os = "linux"))]
+        let thread_id = 0; // Receipt windows are enabled only on Linux.
         let before_ns = monotonic_ns();
         f(word);
         let after_ns = monotonic_ns();
@@ -134,6 +139,7 @@ impl Span {
         let mut windows = proof.lock().unwrap();
         if windows.len() <= 128 {
             windows.push(MarkerWindow {
+                thread_id,
                 probe,
                 elapsed_us,
                 before_ns,
@@ -261,7 +267,10 @@ async fn request(
             axum::Json(serde_json::json!([])),
         );
     };
-    if app.batch.is_some() && headers.get("x-ald-proof").is_some_and(|v| v == "1") {
+    if cfg!(target_os = "linux")
+        && app.batch.is_some()
+        && headers.get("x-ald-proof").is_some_and(|v| v == "1")
+    {
         app.proof = Some(Default::default());
     }
     let id = (mode != "unknown").then_some(context);

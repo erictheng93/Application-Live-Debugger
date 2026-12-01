@@ -45,7 +45,9 @@ pub struct WirePlan {
     pub register: u8,
     pub operand: u8,
     pub mode: u8,
-    pub reserved: [u8; 5],
+    /// Include kernel TID after the eight-byte builtin marker on a successful capture.
+    pub builtin_tid: u8,
+    pub reserved: [u8; 4],
     /// Thread-group start time in /proc/PID/stat ticks, checked in BPF on every hit.
     pub start_ticks: u64,
     /// BTF-verified offsets of task_struct.group_leader and task_struct.start_boottime.
@@ -110,7 +112,9 @@ impl WirePlan {
                 C_STRING => self.width == 8 && matches!(self.operand, REGISTER | MEMORY),
                 _ => false,
             }
-            && self.reserved == [0; 5]
+            && (self.builtin_tid == 0
+                || self.builtin_tid == 1 && self.mode == SCALAR && self.width == 8)
+            && self.reserved == [0; 4]
             && task_offset(self.leader_offset)
             && task_offset(self.start_offset)
     }
@@ -190,6 +194,10 @@ pub struct RawEvent {
 }
 
 impl RawEvent {
+    pub fn marker_tid(&self) -> u32 {
+        u32::from_le_bytes([self.data[8], self.data[9], self.data[10], self.data[11]])
+    }
+
     /// Events are untrusted input: every field must be consistent with the plan.
     pub fn valid(&self, plan: &WirePlan) -> bool {
         let len = usize::from(self.len);
@@ -217,6 +225,9 @@ impl RawEvent {
                 CAPTURED if plan.mode == TEXT => true,
                 CAPTURED if plan.mode == VECTOR => plan.width >= 2 && len.is_multiple_of(usize::from(plan.width)) && len / usize::from(plan.width) <= 16,
                 NULL_POINTER | ADDRESS_OVERFLOW | CYCLE => len == 0 && plan.mode >= MEMBER,
+                CAPTURED if plan.builtin_tid == 1 => {
+                    len == 12 && self.marker_tid() > 0 && self.marker_tid() <= i32::MAX as u32
+                }
                 CAPTURED => len == usize::from(plan.width),
                 READ_FAILED => len == 0,
                 TRUNCATED => len == 0 && matches!(plan.mode,C_STRING|TEXT|VECTOR),

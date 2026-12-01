@@ -111,11 +111,11 @@ def check(records):
                     assert probes_in_receipt[op] == required, ("receipt marker count", seq, op)
                 assert probes_in_receipt["future"] >= 3, ("incomplete future receipt", seq)
                 for i, w in enumerate(r["marker_windows"]):
-                    assert w["probe"] in PROBES and 0 < w["before_ns"] <= w["after_ns"]
+                    assert w["probe"] in PROBES and 0 < w["thread_id"] <= 0x7fffffff and 0 < w["before_ns"] <= w["after_ns"]
                     if w["probe"] in rec["sessions"]:
                         key = seq, i
                         remaining_windows.add(key)
-                        windows[w["probe"], w["elapsed_us"]].append((w["before_ns"], w["after_ns"], key))
+                        windows[w["probe"], w["thread_id"], w["elapsed_us"]].append((w["before_ns"], w["after_ns"], key))
             assert tag not in receipts
             receipts[tag] = r
             assert r["status"] == {"error": 500, "cancel": 408}.get(mode, 200)
@@ -136,7 +136,7 @@ def check(records):
                 v = event["result"]["value"]
                 if timed:
                     assert "workload_tag" not in v
-                    matches = [key for lo, hi, key in windows[probe, v["elapsed_us"]]
+                    matches = [key for lo, hi, key in windows[probe, event["thread_id"], v["elapsed_us"]]
                                if lo <= event["timestamp_ns"] <= hi]
                     assert len(matches) <= 1, ("ambiguous receipt windows", probe, event["timestamp_ns"])
                     if not matches:

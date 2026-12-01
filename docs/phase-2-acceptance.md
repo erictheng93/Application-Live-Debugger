@@ -104,4 +104,4 @@ python3 tests/phase2/negative_replay.py tests/phase2/evidence/rerun/agent-observ
 
 **相依授權**。依目前授權決策保留清單，繼續以 Phase 2 CI 的非零狀態揭露拒絕。六個受影響套件中，`matchit` 由兩個 crate 的 Axum 路由引入；trace 的 Rustls 路徑引入 `subtle`、`ring`、`untrusted`、`rustls-webpki`，control-plane 的 JWT 路徑引入 `ring`、`untrusted`、`simple_asn1`。替換方案須重驗既有 TLS／HTTP/2、路由與 JWT 授權契約，並以 `scripts/release/supply-chain.sh phase-two` 通過為關閉條件。
 
-**Marker ABI**。v1 的高 32 位元全部用於 request ID，0 表示 unknown。fixture 在同一程序內最多配置 4,294,967,295 個 ID；耗盡後回覆 503。已封存的測試資料仍可重播。舊版已編譯 ELF 會因描述不符而被拒絕，須重建並重新核准。新測試在回執保存每次 marker 呼叫前後的單調時鐘及對應耗時，用 agent 時戳選出唯一一個回執，再核對 request ID。時間區間重疊且無法唯一比對時驗證失敗。此時間紀錄只在 fixture 稽核模式啟用。
+**Marker ABI**。v1 的高 32 位元全部用於 request ID，0 表示 unknown。fixture 在同一程序內最多配置 4,294,967,295 個 ID；耗盡後回覆 503。已封存的測試資料仍可重播。舊版已編譯 ELF 會因描述不符而被拒絕，須重建並重新核准。新測試在回執保存每次 marker 呼叫前後的單調時鐘及對應耗時，以原生 TID、agent 時戳與耗時選出唯一一個同步呼叫的回執，再核對 request ID。TID 只核對當次 marker 呼叫所屬執行緒；跨 worker 的 request 關聯仍取決於明示 context。無法唯一比對時驗證失敗。此時間紀錄只在 fixture 稽核模式啟用。
