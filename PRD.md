@@ -272,6 +272,9 @@ Session：requested → validated → active → stopping → completed / failed
 | FR-107 同步回傳與展開（已決議） | x86-64 使用一般 uprobe 掛在入口及所有可證明的近端 ret。返回位址不被替換，panic 穿越 frame 時不產生正常返回事件。以執行緒和該次呼叫的堆疊位置配對 RAX 與耗時，有限 LRU 表回收未返回紀錄。對尾呼叫、無法確認的冷區段出口或非標準返回回覆明確錯誤。分支跳回入口時回覆 `unsupported_return_flow`，避免覆寫本次呼叫的起始時間。每個程序共五個配額，入口或行探針各計一個，回傳擷取固定計兩個（一次進入、一次正常返回）。每個函式最多支援 64 個返回點。 |
 | NFR-03 與 §7.1 事件上限衝突（已決議） | 原訂 1% 取樣於 1,000 hits/s 下 30 秒約產生 300 筆事件，超過單一 session 100 筆上限，session 約 10 秒即停止。決議：維持 100 筆上限，改以 0.25% 取樣率在單一 30 秒 session 內完成 29 秒量測（0.3% 時每組約 9% 機率因隨機波動耗盡額度）；每次命中的 trap 成本與取樣率無關，量測仍反映掛載開銷。 |
 | 敏感名稱一律拒絕（已決議） | 整數與布林值沒有內容可供檢查，名稱是唯一的敏感訊號；函式名稱也納入，因為 `verify_pin(value)` 這類參數名稱本身不含敏感字。決議：Phase 1 維持無例外拒絕，命中時整份政策載入失敗並於 stderr 指出該欄位；`cache_key`、`session_id`、`create_session` 等常見名稱因此無法核准，列為已知限制。需獨立核准的例外機制併入 FR-304（Phase 3），不在 Phase 1 以單一管理員旗標實作。 |
+| 相依授權清單（已決議） | 允許清單加入 BSD-3-Clause 與 ISC。兩者皆為寬鬆授權，與建議的專案授權 MIT OR Apache-2.0 相容；涉及的 ring、untrusted、rustls-webpki、subtle、matchit、simple_asn1 是 TLS、JWT 與 Axum 路由的基礎相依，沒有同等成熟的替代品。Copyleft 授權維持排除，新增其他授權類別須另行決議。發布二進位檔時須隨附第三方授權聲明（BSD-3-Clause 要求保留著作權聲明），列為發布檢查項目。 |
+| FR-304 HTTP 審批預覽（已決議） | 控制面的 `POST /api/v1/approvals/{actor}` 保留於 Phase 2 程式碼，預設停用：僅在 application 設定 `approval_reviewer` 時生效，未設定時行為與 Phase 2 相同。它不計入 Phase 2 驗收，也不代表 FR-304 完成；高風險腳本審批與敏感名稱例外仍屬 Phase 3。 |
+| NFR-03 判定規則（已決議） | 判定規則在量測前鎖定，不依結果調整。於專屬 vCPU 或實體 x86-64 Linux 6.6 直接執行 count-only 量測：若每次命中 < 5 µs，維持現行提議值並執行正式五組配對。若 ≥ 5 µs，表示該值低於 uprobe 本身的成本下限（GitHub-hosted 直接執行的參考值為中位數 5.86 µs），絕對上限改為「不高於同機 count-only 中位數的 1.5 倍」，相對門檻（CPU ≤ 5%、P95 ≤ 5%、P99 ≤ 10%）不變。量測完成前 Phase 1 與 Phase 2 標示為「功能驗證通過、未發布」；此項不阻擋合併，阻擋發布。 |
 | addr2line 未採用（已決議） | Resolver 需要逐列檢查 is_stmt、指令邊界與不連續 PC 範圍，直接使用 gimli 行號程式；addr2line 的查詢介面不提供這些資訊，故自必要函式庫移除。 |
 | 開源治理、SLO、資料保留 | 專案名稱、授權、支持矩陣、正式效能 SLO、維護者/審查人、保留政策待產品方確認。 |
 
