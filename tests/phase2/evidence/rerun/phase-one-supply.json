@@ -1,0 +1,50 @@
+{
+  "deny_toml_sha256": "acdfb35d30bc34489267fec1e1f69b43565f4740d32397dff47151dd0aa73a29",
+  "lockfile_sha256": {
+    "Cargo.lock": "756cdcd532204dee5afe367085f714cd46dd6841caee1b03cb0c57ffd0e25565",
+    "probe/Cargo.lock": "2c0399e08df3757cbe413f404819e4d212c9debb456f9a0c4889fb8e4233142f"
+  },
+  "tools": {
+    "cargo": "cargo 1.99.0 (5f94df478 2026-08-27)",
+    "cargo-audit": "cargo-audit-audit 0.22.2",
+    "cargo-cyclonedx": "cargo-cyclonedx-cyclonedx 0.5.10",
+    "cargo-deny": "cargo-deny 0.22.2",
+    "rustc": "rustc 1.99.0 (b940084d7 2026-09-28)"
+  },
+  "workspaces": {
+    "probe": {
+      "cargo_deny_checks": "advisories bans licenses sources",
+      "cargo_deny_result": [
+        "advisories ok",
+        "bans ok",
+        "licenses ok",
+        "sources ok"
+      ],
+      "rustsec_database": {
+        "advisory-count": 1591,
+        "last-commit": "8cfccd2c20916f01964332b40623bc7cb8e1f211",
+        "last-updated": "2026-11-30T14:01:19+01:00"
+      },
+      "rustsec_notices_with_documented_ignore": [],
+      "rustsec_vulnerabilities": [],
+      "sbom_components": 27
+    },
+    "runtime": {
+      "cargo_deny_checks": "advisories bans licenses sources",
+      "cargo_deny_result": [
+        "advisories ok",
+        "bans ok",
+        "licenses ok",
+        "sources ok"
+      ],
+      "rustsec_database": {
+        "advisory-count": 1591,
+        "last-commit": "8cfccd2c20916f01964332b40623bc7cb8e1f211",
+        "last-updated": "2026-11-30T14:01:19+01:00"
+      },
+      "rustsec_notices_with_documented_ignore": [],
+      "rustsec_vulnerabilities": [],
+      "sbom_components": 101
+    }
+  }
+}
