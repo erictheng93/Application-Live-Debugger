@@ -9,7 +9,7 @@ use std::{
 };
 
 async fn run() -> Result<(), String> {
-    let usage = "usage: ald probes | register APPLICATION | builtin APPLICATION http|sql|sync|future|future_terminal | resolve | inspect | status SESSION | cancel SESSION (resolve and inspect read JSON from stdin)";
+    let usage = "usage: ald probes | fields | register APPLICATION | builtin APPLICATION http|sql|sync|future|future_terminal | resolve | inspect | status SESSION | cancel SESSION (resolve and inspect read JSON from stdin)";
     let mut args = env::args().skip(1);
     let op = args.next().ok_or(usage)?;
     let command = match op.as_str() {
@@ -17,6 +17,7 @@ async fn run() -> Result<(), String> {
             println!("{}", application_live_debugger::builtin::Builtin::catalog());
             return Ok(());
         }
+        "fields" => Command::ListApprovedFields,
         "builtin" => {
             let application_id = args.next().ok_or(usage)?;
             let probe =

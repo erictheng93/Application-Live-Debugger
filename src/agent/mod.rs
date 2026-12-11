@@ -228,6 +228,7 @@ impl Sessions {
 
     fn dispatch(&self, state: &Mutex<State>, actor: u32, command: Command) -> Result<Value> {
         let operation = match &command {
+            Command::ListApprovedFields => "list_approved_fields",
             Command::Register { .. } => "register",
             Command::Resolve(_) => "resolve",
             Command::Inspect(_) | Command::Builtin(_) => "inspect",
@@ -299,6 +300,34 @@ impl State {
         };
         match command {
             Command::Status(_) | Command::Cancel(_) => Err("invalid_request"),
+            Command::ListApprovedFields => {
+                let mut applications = Vec::new();
+                for app in self
+                    .policy
+                    .applications
+                    .iter()
+                    .filter(|app| app.actor_uid == actor)
+                {
+                    let fields: Vec<_> = app
+                        .fields
+                        .iter()
+                        .map(|field| {
+                            json!({
+                                "function": field.function,
+                                "variable": field.variable,
+                                "location": field.location,
+                            })
+                        })
+                        .collect();
+                    applications.push(json!({
+                        "application_id": app.application_id,
+                        "registered": self.targets.contains_key(&app.application_id),
+                        "adapter_version": app.adapter_version,
+                        "fields": fields,
+                    }));
+                }
+                Ok(Prepared::Reply(json!({"applications": applications})))
+            }
             Command::Register { application_id } => {
                 let app = self
                     .policy
@@ -618,8 +647,10 @@ pub async fn run() -> Result<()> {
             .await;
             drop(reader);
             let mut response_slot = None;
+            let mut reply_limit = 512;
             let result = match request.map(|r| r.and_then(Request::accept)) {
                 Ok(Ok(command)) => {
+                    reply_limit = command.reply_limit();
                     let slots = match &command {
                         Command::Status(_) | Command::Cancel(_) => controls,
                         _ => operations,
@@ -645,7 +676,7 @@ pub async fn run() -> Result<()> {
             };
             let _ = tokio::time::timeout(
                 Duration::from_secs(2),
-                write_frame(&mut socket, &Reply::new(response), 512 * 1024),
+                write_frame(&mut socket, &Reply::new(response), reply_limit),
             )
             .await;
             drop(response_slot);

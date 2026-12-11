@@ -107,12 +107,23 @@ pub struct SessionId {
     rename_all = "snake_case"
 )]
 pub enum Command {
+    ListApprovedFields,
     Register { application_id: String },
     Builtin(crate::builtin::Activation),
     Resolve(Inspect),
     Inspect(Inspect),
     Status(SessionId),
     Cancel(SessionId),
+}
+
+impl Command {
+    pub fn reply_limit(&self) -> usize {
+        match self {
+            // The policy can contain up to 1 MiB of grants across applications.
+            Self::ListApprovedFields => 1024 * 1024 + 8192,
+            _ => 512 * 1024,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -224,8 +235,9 @@ pub async fn call(command: Command) -> Result<Value, String> {
 }
 
 async fn exchange(socket: &mut UnixStream, command: Command) -> Result<Value, String> {
+    let reply_limit = command.reply_limit();
     write_frame(socket, &Request::new(command), 8192).await?;
-    read_frame::<Reply>(socket, 512 * 1024).await?.accept()
+    read_frame::<Reply>(socket, reply_limit).await?.accept()
 }
 
 #[cfg(test)]

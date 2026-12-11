@@ -36,6 +36,12 @@
 
 建置端須提供核准函式的完整名稱與連結時入口 PC。上例的 104416 僅適用於產生該位址的 fixture。由可信任建置流程確認涉及的編譯單元停用函式合併、連結器停用 ICF，並為最終 ELF 的 SHA-256 產生 `build_evidence`。管理員從該流程取得並核准紀錄。缺少證據、同址有多個函式符號或無法核對唯一名稱時，擷取回覆 `ambiguous_symbol`。若提供的 `build_evidence.sha256` 與 ELF 的 SHA-256 不符，回覆 `build_mismatch`。離線 `ald-artifact ELF FUNCTION VARIABLE` 從 `ELF.ald-build.json` 讀取同格式的建置紀錄。
 
+### 查詢可用變數（FR-112）
+
+執行 `ald fields` 或呼叫無參數的 MCP 工具 `list_approved_fields`。`applications` 陣列只列出政策中 `actor_uid` 符合 socket 對端 UID 的項目。各項包含 `application_id`、`registered`、`adapter_version`（政策省略時為 `null`），以及各核准欄位的 `function`、`variable`、`location`。
+
+選取一筆欄位，加入所屬的 `application_id`，即可將該 JSON 交給 `ald resolve` 的標準輸入或 MCP 的 `resolve_variable`。兩者共用解析結果。已註冊目標的未核准欄位回覆 `unauthorized`。已獲准但尚未註冊的目標回覆 `unregistered_target`，可用 `ald register APPLICATION` 註冊後重試。列出與解析均不建立 session，也不消耗探針配額。
+
 ### 成員路徑、回傳值與內建探針
 
 每筆 `fields` 授權對應一個 application、函式、位置與完整的變數路徑。`variable` 可用點號指定成員，例如 `order.customer.id`。含根變數最多四段，各段皆須非空；核准此路徑僅授權讀取最後的 `id`。

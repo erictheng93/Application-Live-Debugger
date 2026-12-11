@@ -37,6 +37,20 @@ class Live(BaseLive):
         super().__exit__(*args)
 
 
+class DiscoveryLive(Live):
+    def start_agent(self):
+        policy = json.loads(self.policy.read_text())
+        app, = policy["applications"]
+        other = {"function": "observe_text", "variable": "value", "location": {"kind": "function_entry"}}
+        policy["applications"].append({
+            **app, "actor_uid": 1003, "application_id": "other", "adapter_version": 1,
+            "fields": [{"application_id": "other", **other}],
+            "public_strings": [{**other, "literals": [CANARY]}],
+        })
+        self.policy.write_text(json.dumps(policy))
+        super().start_agent()
+
+
 def raw_request(live, version):
     """Speak the wire protocol directly as the actor and return the agent's reply."""
     script = (
@@ -75,13 +89,13 @@ def await_cleanup(baseline, seconds):
 
 
 class Mcp:
-    def __init__(self, live):
+    def __init__(self, live, actor=ACTOR):
         self.process = subprocess.Popen(
             ["./ald-mcp"],
             env=live.env,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            **unprivileged(ACTOR),
+            **unprivileged(actor),
         )
         self.seq = 0
         self.request(
@@ -193,7 +207,7 @@ def check_types():
 
 
 def run():
-    with Live() as live:
+    with DiscoveryLive() as live:
         baseline = bpf_objects()
         base_fds = len(os.listdir(f"/proc/{live.agent.pid}/fd"))
         live.cli("inspect", request={**ENTRY, "variable": CANARY}, error="unauthorized")
@@ -222,7 +236,42 @@ def run():
             tool["name"]: tool
             for tool in mcp.request("tools/list", {})["result"]["tools"]
         }
-        assert set(tools) == {"inspect_variable", "session_status", "cancel_session"}
+        assert set(tools) == {"list_approved_fields", "resolve_variable", "inspect_variable", "session_status", "cancel_session"}
+        for name in ("list_approved_fields", "resolve_variable"):
+            assert tools[name]["annotations"]["readOnlyHint"] is True
+        expected = {"applications": [{
+            "application_id": "fixture", "registered": True, "adapter_version": None,
+            "fields": [{k: v for k, v in f.items() if k != "application_id"} for f in live.fields],
+        }]}
+        assert mcp.tool("list_approved_fields", {}) == live.cli("fields") == expected
+        invalid = mcp.request("tools/call", {"name": "list_approved_fields", "arguments": {CANARY: True}})
+        assert invalid["error"]["code"] == -32602
+        other = Mcp(live, actor=1003)
+        other_field = {"function": "observe_text", "variable": "value", "location": {"kind": "function_entry"}}
+        assert other.tool("list_approved_fields", {}) == {"applications": [{
+            "application_id": "other", "registered": False, "adapter_version": 1, "fields": [other_field],
+        }]}
+        other.tool("resolve_variable", {"application_id": "other", **other_field}, error="unregistered_target")
+        other.tool("resolve_variable", LOCAL, error="unauthorized")
+        other.close()
+        resolved = mcp.tool("resolve_variable", LOCAL)
+        assert resolved == live.cli("resolve", request=LOCAL)
+        assert set(resolved) == {"status", "variable", "type", "location", "pc"}
+        mcp.tool("resolve_variable", {**LOCAL, "variable": CANARY}, error="unauthorized")
+        assert bpf_objects() == baseline
+        assert all(json.loads(line)["record"]["detail"]["action"] == "register"
+                   for line in (live.root / "audit.jsonl").read_text().splitlines())
+        deadline = time.monotonic() + 5
+        while True:
+            denials = live.root / "denials.jsonl"
+            rows = [row for line in denials.read_text().splitlines()
+                    for row in json.loads(line)["record"]["denials"]] if denials.exists() else []
+            seen = {(row["actor"], row["operation"], row["result"]) for row in rows}
+            if {(1003, "resolve", "unregistered_target"), (ACTOR, "resolve", "unauthorized")} <= seen:
+                break
+            assert time.monotonic() < deadline, seen
+            time.sleep(0.05)
+        print("Five MCP tools, UID-scoped field lists, CLI resolve parity and audited refusals passed")
         schema = tools["inspect_variable"]["inputSchema"]["properties"]
         assert (schema["duration_seconds"]["minimum"], schema["duration_seconds"]["maximum"]) == (1, 30)
         assert (schema["max_events"]["minimum"], schema["max_events"]["maximum"]) == (1, 100)
@@ -281,6 +330,9 @@ def run():
                     assert "quota_exceeded" in str(error)
                     denied += 1
             assert len(granted) == 5 and denied == 1
+            reader = Mcp(live)
+            assert reader.tool("resolve_variable", LOCAL) == resolved
+            reader.close()
             for session in granted:
                 assert live.cli("cancel", session)["probe_detached"]
         print("Concurrent requests respected the five-probe per-process quota")
