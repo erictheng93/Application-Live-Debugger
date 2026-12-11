@@ -180,8 +180,11 @@ Dashboard 主流程：選擇 application/build → 查詢可用 source location/
 |---|---|
 | 比較與型別 | 支援 `==`、`!=`、`<`、`<=`、`>`、`>=`。依欄位的 DWARF 型別與位寬解讀整數及檢查常數範圍。有號案例含最小值、−1、0 與最大值；無號案例含 0 與最大值（含 `u64::MAX > 0`）。對每個運算子核對相等與不等的結果。布林常數限 `false`、`true`，順序為 `false < true`。 |
 | 請求驗證 | 未核准欄位回覆 `unauthorized`。對另一欄位下條件、串接多個比較、未知運算子、常數型別不符或超出欄位範圍，均回覆 `invalid_request`。字串、Vec 及其他非整數、非布林欄位回覆 `unsupported_type`；回傳值及其他非入口、非原始碼行的位置回覆 `unsupported_location`；內建探針附帶條件回覆 `invalid_request`。上述拒絕均在掛載前完成。 |
-| 命中與計數 | eBPF 在有效 session 的每次命中讀取核准欄位一次，以同一讀值比較及擷取。不符合時只累加該 session 的 `condition_unmatched`，由 status 回報；不寫 ring buffer、不扣 100 筆事件額度，也不計為 drop。以 100% 取樣依序送入 101 次不符合、1 次符合的命中，須只收到最後 1 筆事件，且不符合計數為 101。調低政策取樣率時，符合者仍須經過取樣，未被抽中的符合者不得計入 `condition_unmatched`。 |
-| 讀取失敗 | 注入一次讀取失敗，status 的 `read_failed` 計數須增加 1，`condition_unmatched` 維持原值。沿用既有讀取失敗的事件處理，不以預設值比較。 |
+| 命中與計數 | 附帶條件時，eBPF 在有效 session 的每次命中讀取核准欄位一次，以同一讀值比較及擷取。不符合時只累加該 session 的 `condition_unmatched`，由 status 回報；不寫 ring buffer、不扣 100 筆事件額度，也不計為 drop。以 100% 取樣依序送入 101 次不符合、1 次符合的命中，須只收到最後 1 筆事件，且不符合計數為 101。調低政策取樣率時，符合者仍須經過取樣，未被抽中的符合者不得計入 `condition_unmatched`。 |
+| 讀取失敗 | 附帶條件時，讀取失敗表示條件無法判定，不以預設值比較。注入讀取失敗並驗證兩種取樣結果：依管理員取樣率抽中時才產生 `read_failed` 事件，扣 1 筆額度，status 的 `read_failed` 計數增加 1；未抽中時不產生事件、不扣額度，該計數維持原值。兩種結果均不得增加 `condition_unmatched`。 |
+| 無條件請求回歸 | 省略條件時沿用先取樣、抽中才讀取的路徑，每次命中成本須與現行相同。以 fixture 驗證未抽中的命中不執行欄位讀取，並重跑既有無條件 NFR-03 配對，核對每次命中的額外 CPU 成本。 |
+| 稽核與狀態 | 依 SEC-08，條件屬於擷取計畫。以 CLI 或 MCP 掛載附帶條件的 session，再以同一 session ID 核對 `audit.jsonl` 的掛載紀錄及 status 回覆，兩者均須列出本次實際採用的運算子與常數。 |
+| 介面範圍 | 本版僅 CLI 與 MCP 支援條件式觸發。控制面 HTTP API 收到帶條件的請求須回覆 `invalid_request`，且不得建立審批計畫或 session。OpenAPI 須反映此限制；Dashboard 不提供條件設定，也不送出帶條件的請求。 |
 | 效能 | 在 `tests/acceptance/benchmark.py` 新增無探針基線與「同一欄位、條件永不成立」探針的五組配對。以 fixture 真值核對不符合計數等於有效視窗命中數、事件與 drop 均為 0。沿用 NFR-03 的環境、流量、視窗、取樣率、相對門檻及 §9.2 量測前鎖定的每次命中 CPU 上限。 |
 
 ## 6. Phase 3 功能需求及驗收
