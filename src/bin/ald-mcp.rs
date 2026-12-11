@@ -24,6 +24,25 @@ async fn invoke(command: Command) -> Result<CallToolResult, ErrorData> {
 
 #[tool_router]
 impl Debugger {
+    #[tool(
+        description = "List this actor's policy-approved applications and fields.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn list_approved_fields(&self) -> Result<CallToolResult, ErrorData> {
+        invoke(Command::ListApprovedFields).await
+    }
+
+    #[tool(
+        description = "Resolve an approved variable on a registered target without attaching a probe.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn resolve_variable(
+        &self,
+        Parameters(request): Parameters<Inspect>,
+    ) -> Result<CallToolResult, ErrorData> {
+        invoke(Command::Resolve(request)).await
+    }
+
     // Read-only diagnosis, but attaching a probe is an authorized side effect (PRD §4.2).
     #[tool(
         description = "Attach a time-limited diagnostic probe to an approved application field. Returns a session ID.",
@@ -75,11 +94,14 @@ impl rmcp::ServerHandler for Debugger {
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<rmcp::model::CallToolResponse, ErrorData> {
         // The SDK's argument errors include the offending token. Strip it at this data boundary.
-        let args = serde_json::Value::Object(request.arguments.clone().unwrap_or_default());
+        let args = request.arguments.clone().unwrap_or_default();
         let valid = match request.name.as_ref() {
-            "inspect_variable" => serde_json::from_value::<Inspect>(args).is_ok(),
+            "list_approved_fields" => args.is_empty(),
+            "resolve_variable" | "inspect_variable" => {
+                serde_json::from_value::<Inspect>(args.into()).is_ok()
+            }
             "session_status" | "cancel_session" => {
-                serde_json::from_value::<SessionId>(args).is_ok()
+                serde_json::from_value::<SessionId>(args.into()).is_ok()
             }
             _ => false,
         };
@@ -115,6 +137,7 @@ mod tests {
             .into_iter()
             .map(|t| (t.name.to_string(), t))
             .collect();
+        assert_eq!(tools.len(), 5);
         let inspect = &tools["inspect_variable"];
         let props = &inspect.input_schema["properties"];
         assert_eq!(props["duration_seconds"]["maximum"], 30);
@@ -124,6 +147,8 @@ mod tests {
             (a.read_only_hint, a.idempotent_hint)
         };
         assert_eq!(hints("inspect_variable"), (Some(false), Some(false)));
+        assert_eq!(hints("list_approved_fields").0, Some(true));
+        assert_eq!(hints("resolve_variable").0, Some(true));
         assert_eq!(hints("session_status").0, Some(true));
         assert_eq!(hints("cancel_session"), (Some(false), Some(true)));
     }

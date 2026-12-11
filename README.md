@@ -83,7 +83,7 @@ ald status SESSION_ID
 }
 ```
 
-MCP 用戶端透過 stdio 啟動 `ald-mcp`，可呼叫 `inspect_variable`、`session_status`、`cancel_session`。CLI 與 MCP 預設連線至 `/run/ald/agent.sock`，測試可設 `ALD_SOCKET`。
+MCP 用戶端透過 stdio 啟動 `ald-mcp`，可先用 `list_approved_fields` 列出對端 UID 獲准查詢的欄位，再用 `resolve_variable` 確認已註冊目標的欄位能否解析。這兩項唯讀操作分別對應 `ald fields` 與 `ald resolve`。需要擷取時用 `inspect_variable` 建立 session，以 `session_status` 查詢或 `cancel_session` 取消。CLI 與 MCP 預設連線至 `/run/ald/agent.sock`，測試可設 `ALD_SOCKET`。
 
 取樣率、狀態與錯誤碼、敏感欄位與字串授權、稽核檔配額及緊急停用方式見[診斷服務操作手冊](docs/operations.md)。
 
