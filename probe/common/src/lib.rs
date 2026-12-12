@@ -1,7 +1,7 @@
 //! Internal little-endian wire format. All padding is explicit.
 #![no_std]
 
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 /// Sampling is in units of 0.01%: 1 is 0.01%, 10_000 is every hit.
 pub const SAMPLE_ALL: u16 = 10_000;
 /// Linux reports /proc/PID/stat starttime in USER_HZ ticks (100 on x86-64).
@@ -47,7 +47,9 @@ pub struct WirePlan {
     pub mode: u8,
     /// Include kernel TID after the eight-byte builtin marker on a successful capture.
     pub builtin_tid: u8,
-    pub reserved: [u8; 4],
+    pub operator: u8,
+    pub signed: u8,
+    pub reserved: [u8; 2],
     /// Thread-group start time in /proc/PID/stat ticks, checked in BPF on every hit.
     pub start_ticks: u64,
     /// BTF-verified offsets of task_struct.group_leader and task_struct.start_boottime.
@@ -60,9 +62,34 @@ pub struct WirePlan {
     pub link_count: u8,
     pub has_capacity: u8,
     pub capacity_offset: u16,
+    pub constant: u64,
 }
 
 impl WirePlan {
+    // Truncate high register bits and bias the sign bit for unsigned ordering.
+    #[inline(always)]
+    pub fn matches(&self, value: u64) -> bool {
+        let (mask, sign) = match self.width {
+            1 => (0xff, 0x80),
+            2 => (0xffff, 0x8000),
+            4 => (0xffff_ffff, 0x8000_0000),
+            8 => (u64::MAX, 1 << 63),
+            _ => return false,
+        };
+        let bias = if self.signed == 1 { sign } else { 0 };
+        let a = (value & mask) ^ bias;
+        let b = (self.constant & mask) ^ bias;
+        match self.operator {
+            1 => a == b,
+            2 => a != b,
+            3 => a < b,
+            4 => a <= b,
+            5 => a > b,
+            6 => a >= b,
+            _ => false,
+        }
+    }
+
     #[inline(always)]
     pub fn valid(&self) -> bool {
         self.version == VERSION
@@ -114,7 +141,16 @@ impl WirePlan {
             }
             && (self.builtin_tid == 0
                 || self.builtin_tid == 1 && self.mode == SCALAR && self.width == 8)
-            && self.reserved == [0; 4]
+            && self.reserved == [0; 2]
+            && match self.operator {
+                0 => self.signed == 0 && self.constant == 0,
+                1..=6 => {
+                    self.signed <= 1
+                        && self.builtin_tid == 0
+                        && matches!(self.mode, SCALAR | MEMBER)
+                }
+                _ => false,
+            }
             && task_offset(self.leader_offset)
             && task_offset(self.start_offset)
     }
@@ -242,7 +278,7 @@ unsafe impl aya::Pod for WirePlan {}
 #[cfg(all(feature = "host", target_os = "linux"))]
 unsafe impl aya::Pod for RawEvent {}
 
-const _: () = assert!(core::mem::size_of::<WirePlan>() == 96);
+const _: () = assert!(core::mem::size_of::<WirePlan>() == 104);
 const _: () = assert!(core::mem::offset_of!(WirePlan, sample_rate) == 54);
 const _: () = assert!(core::mem::size_of::<RawEvent>() == 288);
 
@@ -269,6 +305,51 @@ mod tests {
             ..Default::default()
         };
         assert!(base.valid());
+        let conditional = WirePlan {
+            operator: 1,
+            ..base
+        };
+        assert!(conditional.valid());
+        for mode in [RETURN, C_STRING, TEXT, VECTOR, MEMBER] {
+            let plan = WirePlan {
+                mode,
+                length_offset: if matches!(mode, TEXT | VECTOR) { 8 } else { 0 },
+                width: if mode == TEXT { 1 } else { 8 },
+                has_capacity: u8::from(mode == VECTOR),
+                capacity_offset: if mode == VECTOR { 16 } else { 0 },
+                ..base
+            };
+            assert!(plan.valid());
+            assert_eq!(
+                WirePlan {
+                    operator: 1,
+                    ..plan
+                }
+                .valid(),
+                mode == MEMBER
+            );
+        }
+        for invalid in [
+            WirePlan {
+                builtin_tid: 1,
+                ..conditional
+            },
+            WirePlan {
+                operator: 7,
+                ..base
+            },
+            WirePlan {
+                signed: 2,
+                ..conditional
+            },
+            WirePlan { signed: 1, ..base },
+            WirePlan {
+                constant: 1,
+                ..base
+            },
+        ] {
+            assert!(!invalid.valid());
+        }
         for p in [
             WirePlan {
                 deadline_ns: base.deadline_ns + 1,

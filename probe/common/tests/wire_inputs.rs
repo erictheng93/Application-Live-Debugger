@@ -56,7 +56,7 @@ fn mutated_plans_and_events_enforce_wire_limits() {
         );
         assert_eq!(
             WirePlan {
-                reserved: [v; 4],
+                reserved: [v; 2],
                 ..scalar
             }
             .valid(),
@@ -268,7 +268,7 @@ fn other_wire_versions_are_rejected_on_both_sides() {
     }
     assert_eq!(core::mem::offset_of!(WirePlan, version), 40);
     // Version 4 retains the sampling and identity offsets from v3.
-    assert_eq!(VERSION, 4);
+    assert_eq!(VERSION, 5);
     assert_eq!(core::mem::offset_of!(WirePlan, sample_rate), 54);
     assert_eq!(core::mem::offset_of!(WirePlan, start_ticks), 64);
     assert_eq!(core::mem::offset_of!(RawEvent, version), 24);
@@ -387,5 +387,37 @@ fn vector_layout_and_payload_must_agree() {
             RawEvent { len, ..event }.valid(&plan),
             len <= 64 && len % 4 == 0
         );
+    }
+}
+
+#[test]
+fn condition_ordering_at_every_width() {
+    for width in [1, 2, 4, 8] {
+        let half = 1i128 << (width * 8 - 1);
+        for signed in [0, 1] {
+            let values: &[i128] = if signed == 1 {
+                &[-half, -1, 0, half - 1]
+            } else {
+                &[0, 2 * half - 1]
+            };
+            for &a in values {
+                for &b in values {
+                    for (op, expected) in [a == b, a != b, a < b, a <= b, a > b, a >= b]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        let plan = WirePlan {
+                            width,
+                            signed,
+                            constant: b as u64,
+                            operator: op as u8 + 1,
+                            ..Default::default()
+                        };
+                        let dirty = (a as u64) | !((half * 2 - 1) as u64);
+                        assert_eq!(plan.matches(dirty), expected, "{width} {a} {op} {b}");
+                    }
+                }
+            }
+        }
     }
 }

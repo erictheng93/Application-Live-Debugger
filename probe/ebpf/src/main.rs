@@ -30,7 +30,7 @@ static REVOKED: Array<u64> = Array::with_max_entries(1, 0);
 #[map]
 static TICKETS: Queue<u32> = Queue::with_max_entries(100, 0);
 #[map]
-static COUNTS: Array<u64> = Array::with_max_entries(2, 0);
+static COUNTS: Array<u64> = Array::with_max_entries(3, 0);
 #[map]
 static EVENTS: RingBuf = RingBuf::with_byte_size(16_384, 0);
 #[map]
@@ -136,7 +136,14 @@ fn scalar(plan: &WirePlan, regs: *const pt_regs) -> Option<u64> {
         return Some(reg.wrapping_add(plan.argument));
     }
     let address = reg.checked_add_signed(plan.argument as i64)?;
-    if plan.operand != MEMORY || !can_read(plan) {
+    if plan.operand != MEMORY {
+        return None;
+    }
+    read_integer(plan, address)
+}
+#[inline(always)]
+fn read_integer(plan: &WirePlan, address: u64) -> Option<u64> {
+    if !can_read(plan) {
         return None;
     }
     unsafe {
@@ -178,19 +185,26 @@ fn c_string(plan: &WirePlan, regs: *const pt_regs, data: &mut [u8; 256]) -> Opti
 }
 
 #[inline(always)]
-fn member(plan: &WirePlan, regs: *const pt_regs, data: &mut [u8; 256]) -> Result<u16, u8> {
+fn read_word(plan: &WirePlan, address: u64) -> Option<u64> {
+    if !can_read(plan) {
+        return None;
+    }
+    unsafe { bpf_probe_read_user(address as *const u64).ok() }
+}
+
+#[inline(always)]
+fn object_address(plan: &WirePlan, regs: *const pt_regs) -> Result<u64, u8> {
     let reg = register(regs, plan.register).ok_or(READ_FAILED)?;
     let root = reg
         .checked_add_signed(plan.argument as i64)
         .ok_or(ADDRESS_OVERFLOW)?;
-    let word = |address| {
-        if can_read(plan) {
-            unsafe { bpf_probe_read_user(address as *const u64).ok() }
-        } else {
-            None
-        }
-    };
-    let object = member_address(plan, root, word)?;
+    member_address(plan, root, |address| read_word(plan, address))
+}
+
+#[inline(always)]
+fn member(plan: &WirePlan, regs: *const pt_regs, data: &mut [u8; 256]) -> Result<u16, u8> {
+    let object = object_address(plan, regs)?;
+    let word = |address| read_word(plan, address);
     let (address, len) = if plan.mode == MEMBER {
         (object, u16::from(plan.width))
     } else {
@@ -236,6 +250,27 @@ fn emit(
     now: u64,
     tid: u32,
 ) -> Option<()> {
+    let cached = if plan.operator != 0 {
+        let value = if plan.mode == MEMBER {
+            object_address(plan, regs)
+                .and_then(|address| read_integer(plan, address).ok_or(READ_FAILED))
+        } else {
+            scalar(plan, regs).ok_or(READ_FAILED)
+        };
+        if let Ok(bits) = value
+            && !plan.matches(bits)
+        {
+            let unmatched = COUNTS.get_ptr_mut(2)?;
+            unsafe { atomic_xadd::<_, _, { AtomicOrdering::Relaxed }>(unmatched, 1u64) };
+            return None;
+        }
+        if !sampled(plan) {
+            return None;
+        }
+        value
+    } else {
+        Err(READ_FAILED)
+    };
     // A successful pop atomically consumes one host-approved ticket across all CPUs.
     let ticket = TICKETS.pop().ok()??;
     if ticket >= u32::from(plan.max_events) {
@@ -253,22 +288,22 @@ fn emit(
         timestamp_ns: now,
         duration_ns: duration.unwrap_or_default(),
         version: VERSION,
-        status: READ_FAILED,
+        status: cached.err().unwrap_or(READ_FAILED),
         reserved: 0,
         len: 0,
         data: [0; 256],
     });
-    // The monotonic clock here bounds when the first capture read may start.
+    // Recheck before publishing a cached value or starting an unconditional read.
     let before_read = unsafe { bpf_ktime_get_ns() };
     if before_read >= plan.deadline_ns || REVOKED.get(0) != Some(&0) {
         // Expiry or revocation ends the session; it is not ring data loss.
         slot.discard(0);
         return None;
     }
-    event.timestamp_ns = before_read;
+    event.timestamp_ns = if plan.operator == 0 { before_read } else { now };
     if plan.mode == RETURN && duration.is_none() {
         event.status = UNMATCHED;
-    } else if plan.mode >= MEMBER {
+    } else if plan.operator == 0 && plan.mode >= MEMBER {
         match member(plan, regs, &mut event.data) {
             Ok(len) => {
                 event.status = CAPTURED;
@@ -281,7 +316,11 @@ fn emit(
             event.status = status;
             event.len = len;
         }
-    } else if let Some(value) = scalar(plan, regs) {
+    } else if let Some(value) = if plan.operator == 0 {
+        scalar(plan, regs)
+    } else {
+        cached.ok()
+    } {
         // High register bytes are outside the authorized scalar.
         let bits = match plan.width {
             1 => value & 0xff,
@@ -312,7 +351,7 @@ fn emit(
 #[uprobe(multi)]
 pub fn observe(ctx: ProbeContext) -> u32 {
     if let Some(plan) = PLAN.get(0) {
-        if plan.mode != RETURN && !sampled(plan) {
+        if plan.mode != RETURN && plan.operator == 0 && !sampled(plan) {
             return 0;
         }
         let now = unsafe { bpf_ktime_get_ns() };

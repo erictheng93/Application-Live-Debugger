@@ -405,6 +405,17 @@ impl State {
                 if builtin.is_some() && (resolved.type_name != "u64" || resolved.byte_width != 8) {
                     return Err("unsupported_type");
                 }
+                let condition = grant
+                    .condition
+                    .map(|c| -> Result<_> {
+                        Ok(ald_probe::Condition {
+                            operator: c.op as u8,
+                            signed: resolved.value_type
+                                == application_live_debugger::resolver::ValueType::Signed,
+                            constant: c.checked_value(resolved.value_type, resolved.byte_width)?,
+                        })
+                    })
+                    .transpose()?;
                 if !attach {
                     return Ok(Prepared::Reply(
                         json!({"status":"available","variable":grant.field.variable,"type":resolved.type_name,"location":grant.field.location,"pc":resolved.pc}),
@@ -421,6 +432,9 @@ impl State {
                     "sha256":approval.artifact.sha256,"function":grant.field.function,"variable":grant.field.variable,
                     "location":grant.field.location,"duration_seconds":grant.duration_seconds,
                     "max_events":grant.max_events,"actor":actor,"policy":self.policy.policy_id});
+                if let Some(c) = grant.condition {
+                    context["condition"] = json!(c);
+                }
                 if let Some(probe) = builtin {
                     context["builtin"] = json!(probe);
                     context["adapter_version"] = json!(ADAPTER_VERSION);
@@ -432,6 +446,7 @@ impl State {
                     target,
                     object: self.object.clone(),
                     resolution: resolved,
+                    condition,
                     builtin,
                     context,
                     seconds: grant.duration_seconds,

@@ -246,6 +246,9 @@ def run(tmp, *, approvals=False):
                 time.sleep(.025)
         admin,viewer,peer=[token(tmp,a) for a in (ADMIN,VIEWER,PEER)]
         doc=request("/openapi.json",admin)
+        assert "condition" not in json.dumps(doc)
+        for route in ("/sessions", "/probes/resolve"):
+            request(route,peer,"POST",dict(FIELD,condition={"op":"==","value":1}),400)
         request("/openapi.json",admin)
         with urllib.request.urlopen(base) as dashboard:
             assert "frame-ancestors 'none'" in dashboard.headers["Content-Security-Policy"]
@@ -272,6 +275,7 @@ def run(tmp, *, approvals=False):
         if approvals:
             from concurrent.futures import ThreadPoolExecutor
             review = "/approvals/" + PEER
+            request(review,admin,"POST",dict(FIELD,condition=None),400)
             request("/sessions",peer,"POST",FIELD,403)
             request("/approvals/" + ADMIN,admin,"POST",FIELD,403)
             request(review,viewer,"POST",FIELD,403)

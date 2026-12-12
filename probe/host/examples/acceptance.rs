@@ -163,6 +163,17 @@ mod guest {
                 println!("done");
                 continue;
             }
+            if line == "member-errors" {
+                let mut link = 0u64;
+                let root = &raw mut link;
+                for pointer in [0, root as u64, u64::MAX, 1] {
+                    link = pointer;
+                    black_box(&link);
+                    checked_string(root.cast());
+                }
+                println!("done");
+                continue;
+            }
             if let Some(text) = line.strip_prefix("cstr ") {
                 let string = std::ffi::CString::new(text).unwrap();
                 checked_string(if text == "null" {
@@ -258,6 +269,7 @@ mod guest {
             return_offsets: &[],
             duration_seconds: 30,
             max_events: 100,
+            condition: None,
             sample_rate: 10_000,
             width: 8,
             operand: Operand::Register(5),
@@ -270,6 +282,90 @@ mod guest {
                 assert_eq!(stdout.next().unwrap(), (v * 17 + 3).to_string());
             }};
         }
+        // The same pointer chain must report the same specific errors before and after filtering.
+        for condition in [
+            None,
+            Some(ald_probe::Condition {
+                operator: 1,
+                signed: false,
+                constant: 42,
+            }),
+        ] {
+            let mut session = Session::attach(
+                &object,
+                &exe,
+                Plan {
+                    condition,
+                    file_offset: file_offset(checked_string as *const () as u64),
+                    mode: Mode::Member {
+                        links: [0; 3],
+                        count: 1,
+                        offset: 0,
+                        sequence: ald_probe::Sequence::Scalar,
+                        data_offset: 0,
+                        length_offset: 0,
+                        capacity_offset: None,
+                    },
+                    ..base
+                },
+                || true,
+            )
+            .unwrap();
+            writeln!(stdin, "member-errors").unwrap();
+            assert_eq!(stdout.next().unwrap(), "done");
+            session.stop().unwrap();
+            for status in [
+                ald_probe::NULL_POINTER,
+                ald_probe::CYCLE,
+                ald_probe::ADDRESS_OVERFLOW,
+                READ_FAILED,
+            ] {
+                assert_eq!(session.next().unwrap().unwrap().status, status);
+            }
+            assert_eq!(session.condition_unmatched().unwrap(), 0);
+        }
+        // FR-210: an inaccessible address must never compare as zero.
+        for failed in [false, true] {
+            let operand = if failed {
+                Operand::RegisterAddress {
+                    register: 5,
+                    displacement: 0,
+                }
+            } else {
+                base.operand
+            };
+            let mut s = Session::attach(
+                &object,
+                &exe,
+                Plan {
+                    condition: Some(ald_probe::Condition {
+                        operator: 2,
+                        signed: true,
+                        constant: 0,
+                    }),
+                    sample_rate: 5000,
+                    operand,
+                    ..base
+                },
+                || true,
+            )
+            .unwrap();
+            for _ in 0..48 {
+                hit!(1);
+            }
+            s.stop().unwrap();
+            let (attempts, drops) = s.counts().unwrap();
+            assert!(attempts > 0 && attempts < 48);
+            assert_eq!((drops, s.condition_unmatched().unwrap()), (0, 0));
+            for _ in 0..attempts {
+                assert_eq!(
+                    s.next().unwrap().unwrap().status,
+                    if failed { READ_FAILED } else { CAPTURED }
+                );
+            }
+            assert!(s.next().unwrap().is_none());
+        }
+        println!("FR-210 sampled matches and read failures passed");
         let mut single = Session::attach(
             &object,
             &exe,
