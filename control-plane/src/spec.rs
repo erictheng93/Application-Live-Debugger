@@ -222,10 +222,9 @@ fn document() -> Value {
     }
     endpoints!(describe);
     let mut inspect = json!(schemars::schema_for!(Inspect));
-    inspect["properties"]
-        .as_object_mut()
-        .unwrap()
-        .remove("expected_target");
+    for key in ["expected_target", "condition"] {
+        inspect["properties"].as_object_mut().unwrap().remove(key);
+    }
     // schemars' local definitions are rooted at the standalone schema.
     let defs = inspect
         .as_object_mut()
@@ -236,7 +235,10 @@ fn document() -> Value {
     schemas["Execution"] = json!({"type":"object","additionalProperties":false,"required":["thread_id"],"properties":{"thread_id":{"type":"integer","minimum":1,"maximum":i32::MAX,"description":"Kernel thread running this event. A request can move between threads and a thread can serve many requests. Never use it for request correlation."}}});
     schemas["CaptureEvent"] = json!({"type":"object","properties":{"execution":{"$ref":"#/components/schemas/Execution"}}});
     for (k, v) in defs.as_object().unwrap() {
-        if k != "ExpectedTarget" {
+        if !matches!(
+            k.as_str(),
+            "ExpectedTarget" | "Condition" | "Operator" | "Constant"
+        ) {
             schemas[k] = v.clone();
         }
     }

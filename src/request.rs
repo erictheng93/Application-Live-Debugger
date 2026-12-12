@@ -33,6 +33,75 @@ pub struct Inspect {
     max_events: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_target: Option<ExpectedTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub condition: Option<Condition>,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Condition {
+    pub op: Operator,
+    pub value: Constant,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize, schemars::JsonSchema)]
+#[repr(u8)]
+pub enum Operator {
+    #[serde(rename = "==")]
+    Eq = 1,
+    #[serde(rename = "!=")]
+    Ne,
+    #[serde(rename = "<")]
+    Lt,
+    #[serde(rename = "<=")]
+    Le,
+    #[serde(rename = ">")]
+    Gt,
+    #[serde(rename = ">=")]
+    Ge,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(untagged)]
+pub enum Constant {
+    Bool(bool),
+    Unsigned(u64),
+    Signed(i64),
+}
+
+impl Condition {
+    pub fn checked_value(
+        self,
+        ty: crate::resolver::ValueType,
+        width: u8,
+    ) -> Result<u64, &'static str> {
+        use crate::resolver::ValueType;
+        let signed = match ty {
+            ValueType::Bool => {
+                return match self.value {
+                    Constant::Bool(v) => Ok(v.into()),
+                    _ => Err("invalid_request"),
+                };
+            }
+            ValueType::Signed => true,
+            ValueType::Unsigned => false,
+            _ => return Err("unsupported_type"),
+        };
+        if !matches!(width, 1 | 2 | 4 | 8) {
+            return Err("unsupported_type");
+        }
+        let value = match self.value {
+            Constant::Unsigned(n) => i128::from(n),
+            Constant::Signed(n) => i128::from(n),
+            _ => return Err("invalid_request"),
+        };
+        let limit = 1i128 << (width * 8 - u8::from(signed));
+        let min = if signed { -limit } else { 0 };
+        if !(min..limit).contains(&value) {
+            return Err("invalid_request");
+        }
+        Ok(value as u64)
+    }
 }
 
 /// An optional, additional restriction on an existing host approval.
@@ -66,6 +135,7 @@ const fn default_budget() -> u8 {
 
 pub struct AuthorizedField<'a> {
     pub field: &'a Field,
+    pub condition: Option<Condition>,
     pub duration_seconds: u8,
     pub max_events: u8,
 }
@@ -106,7 +176,11 @@ impl Inspect {
             .iter()
             .find(|grant| **grant == requested)
             .ok_or("unauthorized")?;
+        if request.condition.is_some() && matches!(field.location, Location::FunctionReturn {}) {
+            return Err("unsupported_location");
+        }
         Ok(AuthorizedField {
+            condition: request.condition,
             field,
             duration_seconds: request.duration_seconds,
             max_events: request.max_events,
@@ -148,6 +222,24 @@ mod tests {
                 "{key}"
             );
         }
+    }
+
+    #[test]
+    fn condition_constants_fit_resolved_types() {
+        use crate::resolver::ValueType::*;
+        for width in [1, 2, 4, 8] {
+            let half = 1i128 << (8 * width - 1);
+            for (ty, min, max) in [(Signed, -half, half - 1), (Unsigned, 0, 2 * half - 1)] {
+                for n in [min - 1, min, -1, 0, max, max + 1] {
+                    let input = format!(r#"{{"op":"==","value":{n}}}"#);
+                    let value = serde_json::from_str::<Condition>(&input)
+                        .ok()
+                        .and_then(|c| c.checked_value(ty, width).ok());
+                    assert_eq!(value, (min..=max).contains(&n).then_some(n as u64));
+                }
+            }
+        }
+        assert!(serde_json::from_value::<crate::builtin::Activation>(json!({"application_id":"fixture","adapter_version":1,"probe":"http","condition":{"op":"==","value":0}})).is_err());
     }
 
     #[test]

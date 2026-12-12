@@ -154,6 +154,9 @@ impl Session {
         Ok(Some(event))
     }
 
+    pub fn condition_unmatched(&self) -> Result<u64, &'static str> {
+        self.counts.get(&2, 0).map_err(|_| "map_failed")
+    }
     pub fn counts(&self) -> Result<(u64, u64), &'static str> {
         let attempts = self.counts.get(&0, 0).map_err(|_| "map_failed")?;
         let dropped = self.counts.get(&1, 0).map_err(|_| "map_failed")?;

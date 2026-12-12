@@ -36,6 +36,8 @@ flowchart TB
 
 ## Phase 2 開發版
 
+CLI 與 MCP 的解析、擷取請求可加入 `"condition":{"op":">=","value":42}`，只比較本次核准的整數或布林欄位。適用於函式入口及原始碼行，包含成員路徑。[FR-210 操作與計數](docs/operations.md#fr-210-條件式觸發)
+
 Phase 2 增加巢狀欄位擷取、Web 診斷探針、HTTP API 與 Dashboard。開啟 Dashboard 前先依控制面說明註冊身分、受核准程序、符號與來源。功能驗收、效能量測條件與發布狀態收錄於[Phase 2 稽核紀錄](docs/phase-2-acceptance.md)。[控制面與 Dashboard](control-plane/README.md) · [Web fixture 與內建探針](trace/README.md)
 
 ## 取得快照

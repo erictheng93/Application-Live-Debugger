@@ -125,6 +125,11 @@ def workload(live, rate, windows, attached, pair, batch_size=1, field=ENTRY):
             if not current["probe_detached"] or current["status"] == "failed":
                 raise RuntimeError(f"failed cleanup: {current}")
             segment["session"] = {k: current[k] for k in ("session_id", "status", "reason", "captured", "dropped")}
+            if "condition" in field:
+                segment["session"]["condition_unmatched"] = current["condition_unmatched"]
+                if (current["condition_unmatched"] != segment["hits"] or current["events"]
+                        or current["captured"] or current["dropped"]):
+                    raise RuntimeError(f"conditional benchmark truth mismatch: {segment}")
             if any(e["result"]["status"] != "captured" or not live.valid_sample(e["result"]["value"], segment["hits"])
                    for e in current["events"]):
                 raise RuntimeError("invalid captured benchmark sequence")
@@ -190,9 +195,6 @@ def main(live_fixture=None, field=ENTRY):
          "sha256":{p:hashlib.sha256(Path(p).read_bytes()).hexdigest() for p in ((live_fixture.binary if live_fixture else "ald-fixture"),"ald-agent","ald-ebpf")},
          "clock_ticks_per_second":os.sysconf("SC_CLK_TCK"),"cpu_groups":["fixture","agent and watchdog"],
          "sample_percent":SAMPLE_PERCENT,"warmup_seconds":WARMUP_SECONDS,"optimization":"release opt-level=3 debuginfo=2 strip=none"})
-    increments = {key: [] for key in ("cpu_percent", "p95_ns", "p99_ns")}
-    extra_costs = []
-    sufficient = True
     with live_fixture or Live(sample=SAMPLE_PERCENT, fixture_args=("--work-iterations", str(REFERENCE_ITERATIONS))) as live:
         # A just-detached probe can still be visible while kernel reclamation finishes.
         # Take the baseline before warm-up or any measurement creates a probe.
@@ -203,41 +205,7 @@ def main(live_fixture=None, field=ENTRY):
         finished = live.cli("cancel", warmup)
         if not finished["probe_detached"] or not finished["captured"]:
             raise RuntimeError("probed warm-up failed")
-        for pair in range(PAIRS):
-            observations = {}
-            for attached in (bool(pair % 2), not bool(pair % 2)):
-                # The probed side attaches one session before the window and checks it after.
-                observations[attached] = workload(live, 1000, [WINDOW_SECONDS], attached, pair, field=field)
-            base, probe = observations[False], observations[True]
-            deltas = {}
-            for key in increments:
-                deltas[key] = (probe[key] / base[key] - 1)*100 if base[key] else None
-                if deltas[key] is not None:
-                    increments[key].append(deltas[key])
-            segment, = probe["segments"]
-            session = segment["session"]
-            # Any early end (event budget, TTL, drops, protection) makes the pair insufficient. The agent
-            # notices a spent budget only at its next poll, so "still attached" alone is not enough: the
-            # session must end by our cancel, with budget left and no drops.
-            pair_ok = (window_complete(1000, base["segments"][0]) and window_complete(1000, segment)
-                       and segment["attached_after_load"] and session["reason"] == "cancelled"
-                       and 0 < session["captured"] < MAX_EVENTS and session["dropped"] == 0)
-            sufficient &= pair_ok
-            baseline_us = cpu_us_per_hit(base, os.sysconf("SC_CLK_TCK"))
-            extra_us = cpu_us_per_hit(probe, os.sysconf("SC_CLK_TCK")) - baseline_us
-            extra_costs.append(extra_us)
-            emit("PAIR", {"baseline_cpu_us_per_hit":baseline_us, "extra_cpu_us_per_hit":extra_us,"pair":pair,"increase_percent":deltas,
-                          "absolute_cpu_increase_points":probe["cpu_percent"]-base["cpu_percent"],
-                          "achieved_hz":{"baseline":base["achieved_hz"],"probed":probe["achieved_hz"]},
-                          "captured":session["captured"],"dropped":session["dropped"],"stop_reason":session["reason"],
-                          "attached_for_whole_window":segment["attached_after_load"],"sufficient":pair_ok})
-        summary = {k:{"median":statistics.median(v),"worst":max(v)} for k,v in increments.items() if v}
-        emit("PAIRED_SUMMARY", {"extra_cpu_us_per_hit":{"median":statistics.median(extra_costs),"worst":max(extra_costs)},"requested_traffic_and_attachment":sufficient,"increase_percent":summary,
-                                "warmup_seconds":WARMUP_SECONDS,"pairs":PAIRS,"window_seconds":WINDOW_SECONDS,
-                                "session_ttl_seconds":SESSION_TTL_SECONDS,"sample_percent":SAMPLE_PERCENT,
-                                "max_events":MAX_EVENTS,"offered_hz":1000,
-                                "sample_windows":"one uninterrupted session per probed side, attached before the window"})
-
+        passed = run_pairs(live, field, mode, include_condition=live_fixture is None)
         stress_base = workload(live, 10000, [3], False, "stress_baseline", field=field)
         stress = workload(live, 10000, [3], True, "stress", field=field)
         recovery = workload(live, 10000, [3], False, "recovery", field=field)
@@ -257,14 +225,66 @@ def main(live_fixture=None, field=ENTRY):
             raise RuntimeError("stress run retained kernel resources")
         if live.agent is not None and (exit_status := live.agent.poll()) is not None:
             raise RuntimeError(f"agent exited before performance gate: {exit_status}")
-        limits = {"cpu_percent":5, "p95_ns":5, "p99_ns":10}
-        thresholds = {key: len(increments[key]) == PAIRS and max(increments[key]) <= limit
-                      for key,limit in limits.items()}
-        absolute_ok = max(extra_costs) < PROPOSED_CPU_LIMIT_US
-        emit("PERFORMANCE_GATE", {"absolute_cpu_cost_ok":absolute_ok,"thresholds":thresholds,"traffic_and_attachment":sufficient,
-                                  "guest_hardware":os.uname().machine})
-        if not sufficient or (mode == "release" and not (all(thresholds.values()) and absolute_ok)):
+        if not passed:
             raise SystemExit(1)
+
+
+def run_pairs(live, field, mode, *, include_condition):
+    passed = paired_windows(live, field, mode)
+    if include_condition:
+        never = {**field, "condition": {"op": "<", "value": 0}}
+        # FR-210 is informational under PRD §5.4.
+        paired_windows(live, never, mode, never=True)
+    return passed
+
+
+def paired_windows(live, field, mode, never=False):
+    increments = {key: [] for key in ("cpu_percent", "p95_ns", "p99_ns")}
+    extra_costs = []
+    sufficient = True
+    for index in range(PAIRS):
+        observations = {}
+        pair = f"never-{index}" if never else index
+        for attached in (bool(index % 2), not bool(index % 2)):
+            # The probed side attaches one session before the window and checks it after.
+            observations[attached] = workload(live, 1000, [WINDOW_SECONDS], attached, pair, field=field)
+        base, probe = observations[False], observations[True]
+        deltas = {}
+        for key in increments:
+            deltas[key] = (probe[key] / base[key] - 1)*100 if base[key] else None
+            if deltas[key] is not None:
+                increments[key].append(deltas[key])
+        segment, = probe["segments"]
+        session = segment["session"]
+        # Any early end (event budget, TTL, drops, protection) makes the pair insufficient. The agent
+        # notices a spent budget only at its next poll, so "still attached" alone is not enough: the
+        # session must end by our cancel, with budget left and no drops.
+        pair_ok = (window_complete(1000, base["segments"][0]) and window_complete(1000, segment)
+                   and segment["attached_after_load"] and session["reason"] == "cancelled"
+                   and (session["captured"] == 0 if never else 0 < session["captured"] < MAX_EVENTS) and session["dropped"] == 0)
+        sufficient &= pair_ok
+        baseline_us = cpu_us_per_hit(base, os.sysconf("SC_CLK_TCK"))
+        extra_us = cpu_us_per_hit(probe, os.sysconf("SC_CLK_TCK")) - baseline_us
+        extra_costs.append(extra_us)
+        emit("CONDITION_PAIR" if never else "PAIR", {"baseline_cpu_us_per_hit":baseline_us, "extra_cpu_us_per_hit":extra_us,"pair":pair,"increase_percent":deltas,
+                      "absolute_cpu_increase_points":probe["cpu_percent"]-base["cpu_percent"],
+                      "achieved_hz":{"baseline":base["achieved_hz"],"probed":probe["achieved_hz"]},
+                      "captured":session["captured"],"dropped":session["dropped"],"stop_reason":session["reason"],
+                      "attached_for_whole_window":segment["attached_after_load"],"sufficient":pair_ok})
+    summary = {k:{"median":statistics.median(v),"worst":max(v)} for k,v in increments.items() if v}
+    emit("CONDITION_SUMMARY" if never else "PAIRED_SUMMARY", {"extra_cpu_us_per_hit":{"median":statistics.median(extra_costs),"worst":max(extra_costs)},"requested_traffic_and_attachment":sufficient,"increase_percent":summary,
+                            "warmup_seconds":WARMUP_SECONDS,"pairs":PAIRS,"window_seconds":WINDOW_SECONDS,
+                            "session_ttl_seconds":SESSION_TTL_SECONDS,"sample_percent":SAMPLE_PERCENT,
+                            "max_events":MAX_EVENTS,"offered_hz":1000,
+                            "sample_windows":"one uninterrupted session per probed side, attached before the window"})
+
+    limits = {"cpu_percent":5, "p95_ns":5, "p99_ns":10}
+    thresholds = {key: len(increments[key]) == PAIRS and max(increments[key]) <= limit
+                  for key,limit in limits.items()}
+    absolute_ok = max(extra_costs) < PROPOSED_CPU_LIMIT_US
+    emit("CONDITION_GATE" if never else "PERFORMANCE_GATE", {"absolute_cpu_cost_ok":absolute_ok,"thresholds":thresholds,"traffic_and_attachment":sufficient,
+                              "guest_hardware":os.uname().machine})
+    return sufficient and (mode != "release" or (all(thresholds.values()) and absolute_ok))
 
 
 if __name__ == "__main__":

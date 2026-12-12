@@ -128,3 +128,9 @@ python3 tests/phase2/negative_replay.py target/phase2/review/agent-observations.
 ```sh
 python3 tests/phase2/web_truth.py tests/phase2/evidence/execution/web-live.log.gz target/phase2/execution-replay
 ```
+
+## 7. FR-210 條件式觸發（2026-12-12）
+
+功能驗證通過，正式效能待專屬主機量測。Linux 6.6.142 x86-64 客體通過 `probe/check-kernel.sh`、`tests/session-e2e.sh` 與 `tests/members/run.sh`。100% 取樣、額度 1 筆時，依序送入 101 次不符合與 1 次符合，結果為 `captured=1`、`condition_unmatched=101`、`dropped=0`。O0 至 O3 均驗證成員路徑。控制面拒絕附帶條件的解析、審批與掛載。
+
+[PR #6](https://github.com/erictheng93/Application-Live-Debugger/pull/6) 列出測試對照。CI 的 `condition_never` 以五組無探針與條件永不成立的視窗配對，僅供參考。正式 NFR-03 仍須依 §9.2 在專屬 Linux 6.6 主機重測。

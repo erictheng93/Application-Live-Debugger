@@ -406,7 +406,7 @@ fn authorized<'a>(
     v: &Value,
     a: &'a Application,
 ) -> Result<application_live_debugger::request::AuthorizedField<'a>> {
-    if v.get("expected_target").is_some() {
+    if v.get("expected_target").is_some() || v.get("condition").is_some() {
         return Err(ErrCode("invalid_request"));
     }
     let data = serde_json::to_vec(v).map_err(|_| ErrCode("invalid_request"))?;
@@ -418,7 +418,7 @@ async fn inspect(s: &App, c: &Claims, body: Payload, attach: bool) -> Result<Jso
         return Err(ErrCode("unauthorized"));
     }
     let Json(v) = body.map_err(|_| ErrCode("invalid_request"))?;
-    if v.get("expected_target").is_some() {
+    if v.get("expected_target").is_some() || v.get("condition").is_some() {
         return Err(ErrCode("invalid_request"));
     }
     let id = v["application_id"]
