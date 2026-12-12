@@ -164,6 +164,13 @@ def check_types():
         fields=fields,
         public_strings=[{**text, "literals": ["ready"]}],
     ) as live:
+        live.cli("resolve", request={**fields[-1], "condition": {"op": "==", "value": 0}}, error="unsupported_type")
+        live.cli("inspect", request={**fields[-2], "condition": {"op": "==", "value": 1}}, error="invalid_request")
+        session = live.inspect({**fields[-2], "condition": {"op": "<", "value": True}}, count=1)
+        live.hit(1)
+        live.hit(0)
+        report = live.wait(session)
+        assert report["condition_unmatched"] == 1 and report["events"][0]["result"]["value"] is False
         for name, field in zip(names, fields):
             events = 4 if name == "text" else 1
             session = live.inspect(field, count=events)
@@ -204,6 +211,39 @@ def check_types():
     print(
         "All scalar widths and bounded C-string capture, redaction, invalid pointer, truncation passed"
     )
+
+
+def check_conditions():
+    condition = {"op": "==", "value": 101}
+    with Live() as live:
+        for command in ("inspect", "resolve"):
+            for bad in ({"op": "?", "value": 1}, {**condition, "variable": "other"},
+                        [condition, condition], {**condition, "value": True},
+                        {**condition, "value": -1}, {**condition, "value": 2**32}):
+                live.cli(command, request={**ENTRY, "condition": bad}, error="invalid_request")
+            live.cli(command, request={**RETURN, "condition": condition}, error="unsupported_location")
+            live.cli(command, request={**ENTRY, "variable": "other", "condition": condition}, error="unauthorized")
+        session = live.inspect({**ENTRY, "condition": condition}, count=1)
+        for i in range(102):
+            live.hit(i)
+        report = live.wait(session)
+        assert (report["captured"], report["condition_unmatched"], report["dropped"]) == (1, 101, 0), report
+        event, = report["events"]
+        assert event["result"]["value"] == 101 and report["condition"] == condition
+        rows = [json.loads(line)["record"]["detail"] for line in (live.root / "audit.jsonl").read_text().splitlines()]
+        assert any(r["action"] == "attach" and r["approval"]["session_id"] == session
+                   and r["approval"]["condition"] == condition for r in rows)
+        print("FR-210 captured=1 condition_unmatched=101 dropped=0 and audit passed")
+        mcp = Mcp(live)
+        for name in ("inspect_variable", "resolve_variable"):
+            mcp.tool(name, {**ENTRY, "condition": {"op": ">", "value": 2**32}}, error="invalid_request")
+        request = {**LOCAL, "condition": {"op": "<", "value": 0}, "max_events": 1}
+        session = mcp.tool("inspect_variable", request)["session_id"]
+        live.hit(50)
+        live.hit(49)
+        report = live.wait(session)
+        assert report["events"][0]["result"]["value"] == -17 and report["condition_unmatched"] == 1
+        mcp.close()
 
 
 def run():
@@ -430,5 +470,6 @@ def run():
 
 
 if __name__ == "__main__":
+    check_conditions()
     run()
     check_types()

@@ -258,6 +258,7 @@ mod guest {
             return_offsets: &[],
             duration_seconds: 30,
             max_events: 100,
+            condition: None,
             sample_rate: 10_000,
             width: 8,
             operand: Operand::Register(5),
@@ -270,6 +271,48 @@ mod guest {
                 assert_eq!(stdout.next().unwrap(), (v * 17 + 3).to_string());
             }};
         }
+        // FR-210: an inaccessible address must never compare as zero.
+        for failed in [false, true] {
+            let operand = if failed {
+                Operand::RegisterAddress {
+                    register: 5,
+                    displacement: 0,
+                }
+            } else {
+                base.operand
+            };
+            let mut s = Session::attach(
+                &object,
+                &exe,
+                Plan {
+                    condition: Some(ald_probe::Condition {
+                        operator: 2,
+                        signed: true,
+                        constant: 0,
+                    }),
+                    sample_rate: 5000,
+                    operand,
+                    ..base
+                },
+                || true,
+            )
+            .unwrap();
+            for _ in 0..48 {
+                hit!(1);
+            }
+            s.stop().unwrap();
+            let (attempts, drops) = s.counts().unwrap();
+            assert!(attempts > 0 && attempts < 48);
+            assert_eq!((drops, s.condition_unmatched().unwrap()), (0, 0));
+            for _ in 0..attempts {
+                assert_eq!(
+                    s.next().unwrap().unwrap().status,
+                    if failed { READ_FAILED } else { CAPTURED }
+                );
+            }
+            assert!(s.next().unwrap().is_none());
+        }
+        println!("FR-210 sampled matches and read failures passed");
         let mut single = Session::attach(
             &object,
             &exe,

@@ -114,3 +114,15 @@ C 字串與 Rust `String`、`&str` 共用 application 的 `public_strings`。例
 Agent 發生 panic、持續觀測到尚未結束的擷取執行緒至少 3 秒未更新輪詢進度，或與 watchdog 失聯時，會中止整個程序。輪詢停滯與探針沒有命中是兩件事，正常等待事件的 session 仍會輪詢。若 agent 本身失去回應，獨立的 watchdog 也可終止它。
 
 程序結束後，核心會隨檔案描述元關閉而釋放探針。請由服務管理器重新啟動 `ald-agent`，並查看 stderr 的 `agent_failed` 原因。先前的 session 與記憶體快照無法恢復；重新執行 `ald register APPLICATION` 後，依核准政策建立新的 session。
+
+## FR-210 條件式觸發
+
+先以 `ald resolve` 驗證型別與範圍，再將相同 JSON 傳給 `ald inspect`。MCP 的 `resolve_variable`、`inspect_variable` 接受相同格式。
+
+```json
+{"application_id":"fixture","function":"fixture_quantity","location":{"kind":"function_entry"},"variable":"sequence","condition":{"op":">=","value":42}}
+```
+
+限函式入口或原始碼行的單一已核准欄位，含成員路徑。可用 `==`、`!=`、`<`、`<=`、`>`、`>=`。整數須在 DWARF 型別範圍內，布林限 JSON 的 `false`、`true`，前者較小。回傳值、字串、Vec、內建探針、HTTP 控制面與 Dashboard 不支援。常數會記入 audit.jsonl 的掛載計畫與 session 狀態，請勿填入機密。
+
+有條件時每次有效命中都會讀值。不符合只增加 `ald status` 的 `condition_unmatched`，不占額度或計入 dropped。符合或讀取失敗時才依政策取樣，抽中才消耗事件額度。讀取失敗列在 `not_captured.read_failed`。省略條件時先取樣，未抽中即返回。降低取樣率仍須負擔條件讀取成本。

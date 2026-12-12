@@ -22,6 +22,7 @@ pub(super) struct Capture {
     pub target: Arc<Target>,
     pub object: Arc<Vec<u8>>,
     pub resolution: Resolution,
+    pub condition: Option<ald_probe::Condition>,
     pub builtin: Option<application_live_debugger::builtin::Builtin>,
     pub context: Value,
     pub seconds: u8,
@@ -41,6 +42,7 @@ struct Report {
     events: Vec<Value>,
     captured: u64,
     dropped: u64,
+    condition_unmatched: u64,
     detached: bool,
     finished: Option<Instant>,
     cancel: bool,
@@ -94,6 +96,10 @@ impl Live {
             "dropped": r.dropped,
             "probe_detached": r.detached,
         });
+        if let Some(c) = self.context.get("condition") {
+            snapshot["condition"] = c.clone();
+        }
+        snapshot["condition_unmatched"] = json!(r.condition_unmatched);
         if self.context["builtin"] == "http" {
             let mut statuses = std::collections::BTreeMap::<u64, usize>::new();
             for status in r
@@ -231,6 +237,7 @@ pub(super) fn start(job: Capture) -> Result<Live> {
         duration_seconds: job.seconds,
         max_events: job.events,
         sample_rate: job.sample,
+        condition: job.condition,
         width: spec.byte_width,
         operand,
         mode,
@@ -256,6 +263,7 @@ pub(super) fn start(job: Capture) -> Result<Live> {
             events: Vec::new(),
             captured: 0,
             dropped: 0,
+            condition_unmatched: 0,
             detached: false,
             finished: None,
             cancel: false,
@@ -376,6 +384,9 @@ fn drain(session: &mut Session, job: &Capture, report: &Shared) -> Result<()> {
     r.events.extend(events);
     r.captured = status_count(&r.events, "captured");
     r.dropped = drops;
+    if job.condition.is_some() {
+        r.condition_unmatched = session.condition_unmatched()?;
+    }
     r.last_poll = Instant::now();
     Ok(())
 }

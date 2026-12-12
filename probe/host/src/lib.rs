@@ -39,7 +39,15 @@ pub enum Sequence {
 }
 
 #[derive(Clone, Copy)]
+pub struct Condition {
+    pub operator: u8,
+    pub signed: bool,
+    pub constant: u64,
+}
+
+#[derive(Clone, Copy)]
 pub struct Plan<'a> {
+    pub condition: Option<Condition>,
     pub session_id: u64,
     pub pid: u32,
     pub uid: u32,
@@ -131,6 +139,14 @@ impl Plan<'_> {
             w.has_capacity = u8::from(capacity_offset.is_some());
             w.capacity_offset = capacity_offset.unwrap_or_default();
         }
+        if let Some(c) = self.condition {
+            if c.operator == 0 {
+                return Err("invalid_plan");
+            }
+            w.operator = c.operator;
+            w.signed = c.signed.into();
+            w.constant = c.constant;
+        }
         if !w.valid() {
             return Err("invalid_plan");
         }
@@ -184,6 +200,7 @@ mod tests {
             return_offsets: &[],
             duration_seconds: 1,
             max_events: 1,
+            condition: None,
             sample_rate: 100,
             width: 4,
             mode: Mode::Scalar,
