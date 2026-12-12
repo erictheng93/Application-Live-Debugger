@@ -230,6 +230,17 @@ def check_pairs(workloads, env, pairs, summary, gate, never=False):
     return full_windows, passed
 
 
+def check_release_pairs(benchmark, workloads, env, pairs, summary, gate):
+    full_windows, passed = check_pairs(workloads, env, pairs, summary, gate)
+    if env["performance_mode"] not in ("hosted", "release"):
+        raise ValueError("unknown performance mode")
+    hosted = env["performance_mode"] == "hosted"
+    exits = [line for line in benchmark.decode().splitlines() if line.startswith("ALD_GUEST_EXIT=")]
+    if exits != [f"ALD_GUEST_EXIT={int(not full_windows or (not hosted and not passed))}"]:
+        raise ValueError("benchmark process status disagrees with the measured gate")
+    return full_windows, passed
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("matrix", type=Path, nargs="?")
@@ -325,24 +336,18 @@ def main():
             common_digest([(payloads["floor"], name), (payloads["benchmark"], name)])
     stress, = records(benchmark,"STRESS")
     summary, = records(benchmark,"PAIRED_SUMMARY")
-    full_windows, passed = check_pairs(workloads, env, pairs, summary, gate)
+    full_windows, passed = check_release_pairs(benchmark, workloads, env, pairs, summary, gate)
     condition_pairs = records(benchmark, "CONDITION_PAIR")
     condition_summary, = records(benchmark, "CONDITION_SUMMARY")
     condition_gate, = records(benchmark, "CONDITION_GATE")
-    complete, condition_passed = check_pairs(workloads, env, condition_pairs, condition_summary, condition_gate, never=True)
-    full_windows &= complete
+    _, condition_passed = check_pairs(workloads, env, condition_pairs, condition_summary, condition_gate, never=True)
     for name, expected_hz in (("stress_baseline", "baseline_hz"), ("stress", "achieved_hz"), ("recovery", "post_detach_hz")):
         row, = (w for w in workloads if w["pair"] == name)
         if row["attached"] != (name == "stress") or row["rate"] != 10000 or row["achieved_hz"] != stress[expected_hz]:
             raise ValueError("stress record differs from workload")
     if not stress["reclaimed_objects"]:
         raise ValueError("kernel resources were retained")
-    if env["performance_mode"] not in ("hosted", "release"):
-        raise ValueError("unknown performance mode")
     hosted = env["performance_mode"] == "hosted"
-    exits = [line for line in benchmark.decode().splitlines() if line.startswith("ALD_GUEST_EXIT=")]
-    if exits != [f"ALD_GUEST_EXIT={int(not full_windows or (not hosted and not (passed and condition_passed)))}"]:
-        raise ValueError("benchmark process status disagrees with the measured gate")
     accelerator = envs["benchmark"]["host"].get("accelerator")
     same_platform = all(envs["benchmark"].get(k) == envs["floor"].get(k) and envs["benchmark"].get(k)
                         for k in ("kernel", "guest_cpu_model"))

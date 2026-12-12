@@ -163,6 +163,17 @@ mod guest {
                 println!("done");
                 continue;
             }
+            if line == "member-errors" {
+                let mut link = 0u64;
+                let root = &raw mut link;
+                for pointer in [0, root as u64, u64::MAX, 1] {
+                    link = pointer;
+                    black_box(&link);
+                    checked_string(root.cast());
+                }
+                println!("done");
+                continue;
+            }
             if let Some(text) = line.strip_prefix("cstr ") {
                 let string = std::ffi::CString::new(text).unwrap();
                 checked_string(if text == "null" {
@@ -270,6 +281,48 @@ mod guest {
                 writeln!(stdin, "{v}").unwrap();
                 assert_eq!(stdout.next().unwrap(), (v * 17 + 3).to_string());
             }};
+        }
+        // The same pointer chain must report the same specific errors before and after filtering.
+        for condition in [
+            None,
+            Some(ald_probe::Condition {
+                operator: 1,
+                signed: false,
+                constant: 42,
+            }),
+        ] {
+            let mut session = Session::attach(
+                &object,
+                &exe,
+                Plan {
+                    condition,
+                    file_offset: file_offset(checked_string as *const () as u64),
+                    mode: Mode::Member {
+                        links: [0; 3],
+                        count: 1,
+                        offset: 0,
+                        sequence: ald_probe::Sequence::Scalar,
+                        data_offset: 0,
+                        length_offset: 0,
+                        capacity_offset: None,
+                    },
+                    ..base
+                },
+                || true,
+            )
+            .unwrap();
+            writeln!(stdin, "member-errors").unwrap();
+            assert_eq!(stdout.next().unwrap(), "done");
+            session.stop().unwrap();
+            for status in [
+                ald_probe::NULL_POINTER,
+                ald_probe::CYCLE,
+                ald_probe::ADDRESS_OVERFLOW,
+                READ_FAILED,
+            ] {
+                assert_eq!(session.next().unwrap().unwrap().status, status);
+            }
+            assert_eq!(session.condition_unmatched().unwrap(), 0);
         }
         // FR-210: an inaccessible address must never compare as zero.
         for failed in [false, true] {

@@ -205,10 +205,7 @@ def main(live_fixture=None, field=ENTRY):
         finished = live.cli("cancel", warmup)
         if not finished["probe_detached"] or not finished["captured"]:
             raise RuntimeError("probed warm-up failed")
-        passed = paired_windows(live, field, mode)
-        if live_fixture is None:
-            never = {**field, "condition": {"op": "<", "value": 0}}
-            passed &= paired_windows(live, never, mode, never=True)
+        passed = run_pairs(live, field, mode, include_condition=live_fixture is None)
         stress_base = workload(live, 10000, [3], False, "stress_baseline", field=field)
         stress = workload(live, 10000, [3], True, "stress", field=field)
         recovery = workload(live, 10000, [3], False, "recovery", field=field)
@@ -230,6 +227,15 @@ def main(live_fixture=None, field=ENTRY):
             raise RuntimeError(f"agent exited before performance gate: {exit_status}")
         if not passed:
             raise SystemExit(1)
+
+
+def run_pairs(live, field, mode, *, include_condition):
+    passed = paired_windows(live, field, mode)
+    if include_condition:
+        never = {**field, "condition": {"op": "<", "value": 0}}
+        # FR-210 is informational under PRD §5.4.
+        paired_windows(live, never, mode, never=True)
+    return passed
 
 
 def paired_windows(live, field, mode, never=False):

@@ -478,7 +478,7 @@ fn run(
         with_drops(outcome, dropped).unwrap_or_else(|code| ("failed", code));
     let record = {
         let Ok(mut r) = report.0.lock() else { return };
-        if reason == "ttl" && r.events.is_empty() && r.dropped == 0 {
+        if reason == "ttl" && r.events.is_empty() && r.dropped == 0 && r.condition_unmatched == 0 {
             reason = "no_hits";
         }
         // Kernel objects have already been dropped. Status and other sessions
@@ -490,7 +490,7 @@ fn run(
             "action": if reason == "cancelled" { "cancel" } else { "stop" },
             "approval": job.context, "status": state, "reason": reason,
             "captured": r.captured, "not_captured": not_captured(&r.events),
-            "dropped": r.dropped, "probe_detached": detached,
+            "dropped": r.dropped, "condition_unmatched": r.condition_unmatched, "probe_detached": detached,
         })
     };
     if job.audit.record(job.actor, record).is_err() {

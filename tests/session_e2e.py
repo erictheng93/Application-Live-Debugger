@@ -141,6 +141,26 @@ class Mcp:
         self.process.wait(timeout=5)
 
 
+def check_integer_boundaries(live, field, name):
+    width = int(name[1:])
+    mask = (1 << width) - 1
+    if name.startswith("i"):
+        half = 1 << (width - 1)
+        values = [-half, -1, 0, half - 1]
+        # The fixture subtracts 50 with wrapping arithmetic at the declared width.
+        inputs = [(v + 50) & mask for v in values]
+    else:
+        values = inputs = [0, mask]
+    for op, expected in (("<=", values[:-1]), (">", values[-1:])):
+        session = live.inspect({**field, "condition": {"op": op, "value": 0}})
+        for n in inputs:
+            live.hit(n)
+        report = live.cli("cancel", session)
+        assert [e["result"]["value"] for e in report["events"]] == expected, (name, op, report)
+        assert report["condition_unmatched"] == len(values) - len(expected)
+        assert report["dropped"] == 0
+
+
 def check_types():
     names = (
         "i8",
@@ -172,6 +192,8 @@ def check_types():
         report = live.wait(session)
         assert report["condition_unmatched"] == 1 and report["events"][0]["result"]["value"] is False
         for name, field in zip(names, fields):
+            if name[1:].isdigit():
+                check_integer_boundaries(live, field, name)
             events = 4 if name == "text" else 1
             session = live.inspect(field, count=events)
             for i in range(events):
@@ -216,6 +238,10 @@ def check_types():
 def check_conditions():
     condition = {"op": "==", "value": 101}
     with Live() as live:
+        session = live.inspect({**ENTRY, "condition": condition}, ttl=2)
+        live.hit(0)
+        expired = live.wait(session, 4)
+        assert expired["reason"] == "ttl" and expired["condition_unmatched"] == 1, expired
         for command in ("inspect", "resolve"):
             for bad in ({"op": "?", "value": 1}, {**condition, "variable": "other"},
                         [condition, condition], {**condition, "value": True},

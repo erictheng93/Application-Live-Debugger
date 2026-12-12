@@ -253,12 +253,11 @@ fn emit(
     let cached = if plan.operator != 0 {
         let value = if plan.mode == MEMBER {
             object_address(plan, regs)
-                .ok()
-                .and_then(|address| read_integer(plan, address))
+                .and_then(|address| read_integer(plan, address).ok_or(READ_FAILED))
         } else {
-            scalar(plan, regs)
+            scalar(plan, regs).ok_or(READ_FAILED)
         };
-        if let Some(bits) = value
+        if let Ok(bits) = value
             && !plan.matches(bits)
         {
             let unmatched = COUNTS.get_ptr_mut(2)?;
@@ -270,7 +269,7 @@ fn emit(
         }
         value
     } else {
-        None
+        Err(READ_FAILED)
     };
     // A successful pop atomically consumes one host-approved ticket across all CPUs.
     let ticket = TICKETS.pop().ok()??;
@@ -289,7 +288,7 @@ fn emit(
         timestamp_ns: now,
         duration_ns: duration.unwrap_or_default(),
         version: VERSION,
-        status: READ_FAILED,
+        status: cached.err().unwrap_or(READ_FAILED),
         reserved: 0,
         len: 0,
         data: [0; 256],
@@ -320,7 +319,7 @@ fn emit(
     } else if let Some(value) = if plan.operator == 0 {
         scalar(plan, regs)
     } else {
-        cached
+        cached.ok()
     } {
         // High register bytes are outside the authorized scalar.
         let bits = match plan.width {
