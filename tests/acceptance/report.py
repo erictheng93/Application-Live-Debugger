@@ -62,6 +62,8 @@ def compact(row):
                    gap_seconds=sum(s.get("gap_ns",0) for s in spans) / 1e9,
                    peak_rss_bytes=[max(s["peak_rss_bytes"][i] for s in spans) for i in (0,1)])
     if row["attached"]:
+        if "condition_unmatched" in spans[0]["session"]:
+            summary["condition_unmatched"] = sum(s["session"]["condition_unmatched"] for s in spans)
         summary.update(captured=sum(s["session"]["captured"] for s in spans),
                        dropped=sum(s["session"]["dropped"] for s in spans),
                        verified_full_window_seconds=sum(s["elapsed"] for s in spans if s["attached_after_load"]),
@@ -167,6 +169,67 @@ def read_log(path):
     return gzip.decompress(data) if data.startswith(b"\x1f\x8b") else data
 
 
+def check_pairs(workloads, env, pairs, summary, gate, never=False):
+    # NFR-03 as amended (PRD 9.2): one uninterrupted 30 s-TTL session at 0.25% per probed side.
+    if (env["sample_percent"] != summary["sample_percent"] or env["warmup_seconds"] != summary["warmup_seconds"]
+            or gate["guest_hardware"] != env["arch"]):
+        raise ValueError("benchmark workload and reported run parameters differ")
+    if (summary["sample_percent"], summary["session_ttl_seconds"], summary["max_events"], summary["offered_hz"],
+            summary["window_seconds"], summary["pairs"]) != (0.25, 30, 100, 1000, 29, 5):
+        raise ValueError("benchmark parameters differ from NFR-03")
+    limits = {"cpu_percent": 5, "p95_ns": 5, "p99_ns": 10}
+    thresholds = {key: True for key in limits}
+    full_windows = True
+    extra_costs = []
+    relative_costs = {key: [] for key in limits}
+    if env["reference_iterations"] != 50_000 or env["proposed_cpu_limit_us"] != 5.0:
+        raise ValueError("unexpected NFR-03 reference workload or proposed cost limit")
+    if len(pairs) != 5:
+        raise ValueError("missing benchmark pairs")
+    for index in range(5):
+        pair_id = f"never-{index}" if never else index
+        baseline, = (w for w in workloads if w["pair"] == pair_id and not w["attached"])
+        probed, = (w for w in workloads if w["pair"] == pair_id and w["attached"])
+        pair, = (p for p in pairs if p["pair"] == pair_id)
+        costs = [cost_per_hit(w, env["clock_ticks_per_second"]) for w in (baseline, probed)]
+        extra_costs.append(costs[1] - costs[0])
+        if (not math.isclose(pair["baseline_cpu_us_per_hit"], costs[0])
+                or not math.isclose(pair["extra_cpu_us_per_hit"], extra_costs[-1], abs_tol=1e-9)):
+            raise ValueError("reported CPU cost disagrees with raw ticks")
+        deltas = increases(baseline, probed)
+        if pair["increase_percent"] != deltas:
+            raise ValueError("reported relative change differs from paired observations")
+        for key, limit in limits.items():
+            value = deltas[key]
+            thresholds[key] &= value is not None and value <= limit
+            if value is not None:
+                relative_costs[key].append(value)
+        span, = probed["segments"]
+        session = span["session"]
+        if never and session["condition_unmatched"] != span["hits"]:
+            raise ValueError("condition count differs from fixture hits")
+        sufficient = (full_window(baseline) and full_window(probed) and span["attached_after_load"]
+                      and session["reason"] == "cancelled" and (session["captured"] == 0 if never else 0 < session["captured"] < 100) and session["dropped"] == 0)
+        if (pair["sufficient"] != sufficient or pair["captured"] != session["captured"]
+                or pair["dropped"] != session["dropped"] or pair["stop_reason"] != session["reason"]
+                or pair["attached_for_whole_window"] != span["attached_after_load"]
+                or pair["achieved_hz"] != {"baseline": baseline["achieved_hz"], "probed": probed["achieved_hz"]}
+                or pair["absolute_cpu_increase_points"] != probed["cpu_percent"] - baseline["cpu_percent"]):
+            raise ValueError("reported pair disagrees with observed window")
+        full_windows &= sufficient
+    if (summary["requested_traffic_and_attachment"] != full_windows
+            or summary["increase_percent"] != {k: distribution(v) for k, v in relative_costs.items() if v}):
+        raise ValueError("paired summary differs from measurements")
+    if thresholds != gate["thresholds"] or full_windows != gate["traffic_and_attachment"]:
+        raise ValueError("reported performance gate disagrees with paired measurements")
+    absolute_ok = max(extra_costs) < env["proposed_cpu_limit_us"]
+    if (gate["absolute_cpu_cost_ok"] != absolute_ok or summary["extra_cpu_us_per_hit"] !=
+            {"median": statistics.median(extra_costs), "worst": max(extra_costs)}):
+        raise ValueError("absolute CPU cost summary mismatch")
+    passed = full_windows and all(thresholds.values()) and absolute_ok
+    return full_windows, passed
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("matrix", type=Path, nargs="?")
@@ -262,69 +325,23 @@ def main():
             common_digest([(payloads["floor"], name), (payloads["benchmark"], name)])
     stress, = records(benchmark,"STRESS")
     summary, = records(benchmark,"PAIRED_SUMMARY")
-    # NFR-03 as amended (PRD 9.2): one uninterrupted 30 s-TTL session at 0.25% per probed side.
-    if (env["sample_percent"] != summary["sample_percent"] or env["warmup_seconds"] != summary["warmup_seconds"]
-            or gate["guest_hardware"] != env["arch"]):
-        raise ValueError("benchmark workload and reported run parameters differ")
-    if (summary["sample_percent"], summary["session_ttl_seconds"], summary["max_events"], summary["offered_hz"],
-            summary["window_seconds"], summary["pairs"]) != (0.25, 30, 100, 1000, 29, 5):
-        raise ValueError("benchmark parameters differ from NFR-03")
-    limits = {"cpu_percent": 5, "p95_ns": 5, "p99_ns": 10}
-    thresholds = {key: True for key in limits}
-    full_windows = True
-    extra_costs = []
-    relative_costs = {key: [] for key in limits}
-    if env["reference_iterations"] != 50_000 or env["proposed_cpu_limit_us"] != 5.0:
-        raise ValueError("unexpected NFR-03 reference workload or proposed cost limit")
-    for pair_id in range(5):
-        baseline, = (w for w in workloads if w["pair"] == pair_id and not w["attached"])
-        probed, = (w for w in workloads if w["pair"] == pair_id and w["attached"])
-        pair, = (p for p in pairs if p["pair"] == pair_id)
-        costs = [cost_per_hit(w, env["clock_ticks_per_second"]) for w in (baseline, probed)]
-        extra_costs.append(costs[1] - costs[0])
-        if (not math.isclose(pair["baseline_cpu_us_per_hit"], costs[0])
-                or not math.isclose(pair["extra_cpu_us_per_hit"], extra_costs[-1], abs_tol=1e-9)):
-            raise ValueError("reported CPU cost disagrees with raw ticks")
-        deltas = increases(baseline, probed)
-        if pair["increase_percent"] != deltas:
-            raise ValueError("reported relative change differs from paired observations")
-        for key, limit in limits.items():
-            value = deltas[key]
-            thresholds[key] &= value is not None and value <= limit
-            if value is not None:
-                relative_costs[key].append(value)
-        span, = probed["segments"]
-        session = span["session"]
-        sufficient = (full_window(baseline) and full_window(probed) and span["attached_after_load"]
-                      and session["reason"] == "cancelled" and 0 < session["captured"] < 100 and session["dropped"] == 0)
-        if (pair["sufficient"] != sufficient or pair["captured"] != session["captured"]
-                or pair["dropped"] != session["dropped"] or pair["stop_reason"] != session["reason"]
-                or pair["attached_for_whole_window"] != span["attached_after_load"]
-                or pair["achieved_hz"] != {"baseline": baseline["achieved_hz"], "probed": probed["achieved_hz"]}
-                or pair["absolute_cpu_increase_points"] != probed["cpu_percent"] - baseline["cpu_percent"]):
-            raise ValueError("reported pair disagrees with observed window")
-        full_windows &= sufficient
-    if (summary["requested_traffic_and_attachment"] != full_windows
-            or summary["increase_percent"] != {k: distribution(v) for k, v in relative_costs.items() if v}):
-        raise ValueError("paired summary differs from measurements")
-    if thresholds != gate["thresholds"] or full_windows != gate["traffic_and_attachment"]:
-        raise ValueError("reported performance gate disagrees with paired measurements")
+    full_windows, passed = check_pairs(workloads, env, pairs, summary, gate)
+    condition_pairs = records(benchmark, "CONDITION_PAIR")
+    condition_summary, = records(benchmark, "CONDITION_SUMMARY")
+    condition_gate, = records(benchmark, "CONDITION_GATE")
+    complete, condition_passed = check_pairs(workloads, env, condition_pairs, condition_summary, condition_gate, never=True)
+    full_windows &= complete
     for name, expected_hz in (("stress_baseline", "baseline_hz"), ("stress", "achieved_hz"), ("recovery", "post_detach_hz")):
         row, = (w for w in workloads if w["pair"] == name)
         if row["attached"] != (name == "stress") or row["rate"] != 10000 or row["achieved_hz"] != stress[expected_hz]:
             raise ValueError("stress record differs from workload")
     if not stress["reclaimed_objects"]:
         raise ValueError("kernel resources were retained")
-    absolute_ok = max(extra_costs) < env["proposed_cpu_limit_us"]
-    if (gate["absolute_cpu_cost_ok"] != absolute_ok or summary["extra_cpu_us_per_hit"] !=
-            {"median": statistics.median(extra_costs), "worst": max(extra_costs)}):
-        raise ValueError("absolute CPU cost summary mismatch")
-    passed = full_windows and all(thresholds.values()) and absolute_ok
     if env["performance_mode"] not in ("hosted", "release"):
         raise ValueError("unknown performance mode")
     hosted = env["performance_mode"] == "hosted"
     exits = [line for line in benchmark.decode().splitlines() if line.startswith("ALD_GUEST_EXIT=")]
-    if exits != [f"ALD_GUEST_EXIT={int(not full_windows or (not hosted and not passed))}"]:
+    if exits != [f"ALD_GUEST_EXIT={int(not full_windows or (not hosted and not (passed and condition_passed)))}"]:
         raise ValueError("benchmark process status disagrees with the measured gate")
     accelerator = envs["benchmark"]["host"].get("accelerator")
     same_platform = all(envs["benchmark"].get(k) == envs["floor"].get(k) and envs["benchmark"].get(k)
@@ -340,6 +357,8 @@ def main():
     report = {"run_env":envs, "accelerator":accelerator, "release_eligible":eligible, "measured_thresholds_passed":passed,
               "environment":env, "matrix_matches_benchmark":same_capture,
               "floor_fixture_matches_benchmark":True, "benchmark_passed":eligible and passed,"gate":gate, "paired_summary":summary,
+              "condition_never":{"per_pair":condition_pairs, "paired_summary":condition_summary,
+                                 "gate":condition_gate, "measured_thresholds_passed":condition_passed},
               "per_pair":pairs, "workloads":[compact(r) for r in workloads],
               "stress":stress, "count_only_perf_uprobe":floor_report,
               "matrix":{"artifact_sha256":matrix_env[0], "fixtures":records(matrix,"MATRIX"), "live_checks":captures,

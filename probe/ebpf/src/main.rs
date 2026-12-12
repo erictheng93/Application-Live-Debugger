@@ -185,30 +185,26 @@ fn c_string(plan: &WirePlan, regs: *const pt_regs, data: &mut [u8; 256]) -> Opti
 }
 
 #[inline(always)]
+fn read_word(plan: &WirePlan, address: u64) -> Option<u64> {
+    if !can_read(plan) {
+        return None;
+    }
+    unsafe { bpf_probe_read_user(address as *const u64).ok() }
+}
+
+#[inline(always)]
 fn object_address(plan: &WirePlan, regs: *const pt_regs) -> Result<u64, u8> {
     let reg = register(regs, plan.register).ok_or(READ_FAILED)?;
     let root = reg
         .checked_add_signed(plan.argument as i64)
         .ok_or(ADDRESS_OVERFLOW)?;
-    let word = |address| {
-        if can_read(plan) {
-            unsafe { bpf_probe_read_user(address as *const u64).ok() }
-        } else {
-            None
-        }
-    };
-    member_address(plan, root, word)
+    member_address(plan, root, |address| read_word(plan, address))
 }
+
 #[inline(always)]
 fn member(plan: &WirePlan, regs: *const pt_regs, data: &mut [u8; 256]) -> Result<u16, u8> {
     let object = object_address(plan, regs)?;
-    let word = |address| {
-        if can_read(plan) {
-            unsafe { bpf_probe_read_user(address as *const u64).ok() }
-        } else {
-            None
-        }
-    };
+    let word = |address| read_word(plan, address);
     let (address, len) = if plan.mode == MEMBER {
         (object, u16::from(plan.width))
     } else {
@@ -298,7 +294,7 @@ fn emit(
         len: 0,
         data: [0; 256],
     });
-    // The monotonic clock here bounds when the first capture read may start.
+    // Recheck before publishing a cached value or starting an unconditional read.
     let before_read = unsafe { bpf_ktime_get_ns() };
     if before_read >= plan.deadline_ns || REVOKED.get(0) != Some(&0) {
         // Expiry or revocation ends the session; it is not ring data loss.

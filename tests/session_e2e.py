@@ -234,6 +234,15 @@ def check_conditions():
         assert any(r["action"] == "attach" and r["approval"]["session_id"] == session
                    and r["approval"]["condition"] == condition for r in rows)
         print("FR-210 captured=1 condition_unmatched=101 dropped=0 and audit passed")
+        for op, expected in (("==", [0]), ("!=", [-17, 17]), ("<", [-17]),
+                             ("<=", [-17, 0]), (">", [17]), (">=", [0, 17])):
+            session = live.inspect({**LOCAL, "condition": {"op": op, "value": 0}})
+            for n in (49, 50, 51):
+                live.hit(n)
+            result = live.cli("cancel", session)
+            assert [e["result"]["value"] for e in result["events"]] == expected, (op, result)
+            assert result["condition_unmatched"] == 3 - len(expected)
+
         mcp = Mcp(live)
         for name in ("inspect_variable", "resolve_variable"):
             mcp.tool(name, {**ENTRY, "condition": {"op": ">", "value": 2**32}}, error="invalid_request")
