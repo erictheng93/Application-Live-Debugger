@@ -61,6 +61,7 @@ mod guest {
                 return_offsets: &returns,
                 duration_seconds: 30,
                 max_events: 100,
+                condition: None,
                 sample_rate: 10_000,
                 width: 8,
                 operand: Operand::Register(0),

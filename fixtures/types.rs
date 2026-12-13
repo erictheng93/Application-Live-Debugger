@@ -29,18 +29,18 @@ observe!(observe_text, *const i8, 12);
 fn main() -> io::Result<()> {
     let mut out = io::stdout().lock();
     for line in io::stdin().lock().lines() {
-        let i: u32 = line?
+        let i: u64 = line?
             .parse()
             .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
         observe_i8(black_box(i as i8).wrapping_sub(50));
         observe_i16(black_box(i as i16).wrapping_sub(50));
         observe_i32(black_box(i as i32).wrapping_sub(50));
-        observe_i64(i64::from(black_box(i)) - 50);
-        observe_isize(black_box(i) as isize - 50);
+        observe_i64((black_box(i) as i64).wrapping_sub(50));
+        observe_isize((black_box(i) as isize).wrapping_sub(50));
         observe_u8(black_box(i as u8));
         observe_u16(black_box(i as u16));
-        observe_u32(black_box(i));
-        observe_u64(u64::from(black_box(i)));
+        observe_u32(black_box(i as u32));
+        observe_u64(black_box(i));
         observe_usize(black_box(i) as usize);
         observe_bool(black_box(i) % 2 == 1);
         static LONG: [u8; 256] = [b'x'; 256];
@@ -51,7 +51,7 @@ fn main() -> io::Result<()> {
             _ => LONG.as_ptr().cast(),
         };
         observe_text(black_box(text));
-        let quantity = i64::from(i) - 50;
+        let quantity = i128::from(i) - 50;
         writeln!(out, "{i},{quantity},{}", quantity * 17 + 3)?;
         out.flush()?;
     }

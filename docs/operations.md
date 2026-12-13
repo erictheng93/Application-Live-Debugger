@@ -60,7 +60,7 @@
 
 預設取樣率為 1%。管理員可於 application 設定 `sample_percent`（百分比數字，範圍 0.01 至 100，最小刻度 0.01，例如高頻函式設 `0.3`，fixture 測試設 `100`）；超出範圍或不是 0.01 的倍數時拒絕整份政策。調低取樣不需額外核准，其他限額不變（PRD §7.1）。
 
-同一 UID 可取得自己的 session。到期、額度耗盡或取消都會觸發卸載。結果包含 application、函式、型別、位置、狀態、時間及 drop 計數。`captured` 只計算狀態為 captured 的事件，`not_captured` 依 `read_failed`、`redacted`、`truncated`、`unmatched_return` 分別計數，即使為零也會列出。`invalid_marker`、`invalid_utf8`、`null_pointer`、`address_overflow`、`cycle` 則只在該狀態至少發生一次時出現。`no_hits` 表示期限內未取得事件。
+同一 UID 可取得自己的 session。到期、額度耗盡或取消都會觸發卸載。結果包含 application、函式、型別、位置、狀態、時間及 drop 計數。`captured` 只計算狀態為 captured 的事件，`not_captured` 依 `read_failed`、`redacted`、`truncated`、`unmatched_return` 分別計數，即使為零也會列出。`invalid_marker`、`invalid_utf8`、`null_pointer`、`address_overflow`、`cycle` 則只在該狀態至少發生一次時出現。`no_hits` 表示到期時沒有事件、drop 或已知不符合的命中。若只有不符合的命中，到期原因為 `ttl`，次數見 `condition_unmatched`。
 
 每個 session 的 `max_events` 最多 100（§7.1）。同一程序共有 5 個探針配額，入口或行擷取各佔 1 個，返回擷取固定佔 2 個，超出時回覆 `quota_exceeded`。
 
@@ -114,3 +114,15 @@ C 字串與 Rust `String`、`&str` 共用 application 的 `public_strings`。例
 Agent 發生 panic、持續觀測到尚未結束的擷取執行緒至少 3 秒未更新輪詢進度，或與 watchdog 失聯時，會中止整個程序。輪詢停滯與探針沒有命中是兩件事，正常等待事件的 session 仍會輪詢。若 agent 本身失去回應，獨立的 watchdog 也可終止它。
 
 程序結束後，核心會隨檔案描述元關閉而釋放探針。請由服務管理器重新啟動 `ald-agent`，並查看 stderr 的 `agent_failed` 原因。先前的 session 與記憶體快照無法恢復；重新執行 `ald register APPLICATION` 後，依核准政策建立新的 session。
+
+## FR-210 條件式觸發
+
+先以 `ald resolve` 驗證型別與範圍，再將相同 JSON 傳給 `ald inspect`。MCP 的 `resolve_variable`、`inspect_variable` 接受相同格式。
+
+```json
+{"application_id":"fixture","function":"fixture_quantity","location":{"kind":"function_entry"},"variable":"sequence","condition":{"op":">=","value":42}}
+```
+
+限函式入口或原始碼行的單一已核准欄位，含成員路徑。可用 `==`、`!=`、`<`、`<=`、`>`、`>=`。整數須在 DWARF 型別範圍內，布林限 JSON 的 `false`、`true`，前者較小。回傳值、字串、Vec、內建探針、HTTP 控制面與 Dashboard 不支援。常數會記入 audit.jsonl 的掛載計畫與 session 狀態，請勿填入機密。
+
+有條件時每次有效命中都會讀值。不符合只增加 `ald status` 的 `condition_unmatched`，不占額度或計入 dropped。符合或讀取失敗時才依政策取樣，抽中才消耗事件額度。一般讀取失敗列在 `not_captured.read_failed`。成員路徑仍保留 `null_pointer`、`cycle`、`address_overflow` 各自的計數。省略條件時先取樣，未抽中即返回。降低取樣率仍須負擔條件讀取成本。

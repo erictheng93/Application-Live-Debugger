@@ -34,6 +34,14 @@ for opt in range(4):
         lookup = subprocess.run(["./ald-artifact", binary, "observe_order", variable], capture_output=True, text=True)
         assert lookup.returncode and lookup.stderr.strip() == status, (variable, lookup)
     with Live(fixture=binary, fields=fields, public_strings=public) as live:
+        condition = {"op": ">=", "value": 42}
+        for field in fields[1:]:
+            live.cli("inspect", request={**field, "condition": condition}, error="unsupported_type")
+        session = live.inspect({**fields[0], "condition": condition}, count=1)
+        live.hit(41)
+        live.hit(42)
+        report = live.wait(session)
+        assert report["condition_unmatched"] == 1 and report["events"][0]["result"] == truth("id", 42)
         for field in fields:
             name = field["variable"].split(".")[-1]
             plan = json.loads(subprocess.check_output(["./ald-artifact", binary, "observe_order", field["variable"]]))

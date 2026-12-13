@@ -33,7 +33,7 @@ impl Debugger {
     }
 
     #[tool(
-        description = "Resolve an approved variable on a registered target without attaching a probe.",
+        description = "Resolve an approved variable and validate its optional condition on a registered target without attaching a probe.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn resolve_variable(
@@ -45,7 +45,7 @@ impl Debugger {
 
     // Read-only diagnosis, but attaching a probe is an authorized side effect (PRD §4.2).
     #[tool(
-        description = "Attach a time-limited diagnostic probe to an approved application field. Returns a session ID.",
+        description = "Attach a time-limited diagnostic probe to an approved application field, optionally comparing that field before sampling. Returns a session ID.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -60,7 +60,7 @@ impl Debugger {
         invoke(Command::Inspect(request)).await
     }
     #[tool(
-        description = "Read the session state, sanitized events and drop counts.",
+        description = "Read the session state, condition, sanitized events, unmatched and drop counts.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn session_status(
@@ -140,6 +140,9 @@ mod tests {
         assert_eq!(tools.len(), 5);
         let inspect = &tools["inspect_variable"];
         let props = &inspect.input_schema["properties"];
+        for tool in ["inspect_variable", "resolve_variable"] {
+            assert!(tools[tool].input_schema["properties"]["condition"].is_object());
+        }
         assert_eq!(props["duration_seconds"]["maximum"], 30);
         assert_eq!(props["max_events"]["maximum"], 100);
         let hints = |name: &str| {

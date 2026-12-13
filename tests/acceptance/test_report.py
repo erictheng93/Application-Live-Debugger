@@ -2,11 +2,15 @@
 
 import base64
 import json
+import os
 import struct
 import unittest
 import zlib
 
-from report import floor_result, release_environment
+from unittest.mock import patch
+
+import benchmark
+from report import check_pairs, check_release_pairs, floor_result, release_environment
 
 
 def direct_env():
@@ -54,6 +58,44 @@ def serialize(rows):
 
 
 class ReportTest(unittest.TestCase):
+    def test_condition_over_limit_is_reported_without_failing_release(self):
+        workloads, rows = [], []
+        hz = os.sysconf("SC_CLK_TCK")
+        env = dict(performance_mode="release", sample_percent=0.25, warmup_seconds=benchmark.WARMUP_SECONDS,
+                   reference_iterations=50000, proposed_cpu_limit_us=5, clock_ticks_per_second=hz, arch=os.uname().machine)
+
+        def workload(live, rate, windows, attached, pair, field):
+            never = "condition" in field
+            ticks = 2 * hz if attached and never else hz
+            session = dict(reason="cancelled", captured=0 if never else 50, dropped=0,
+                           condition_unmatched=29000 if never else 0)
+            segment = dict(hits=29000, requested_hits=29000, elapsed=29, requested_seconds=29,
+                           cpu_ticks=[ticks, 0], attached_after_load=attached, session=session)
+            row = dict(pair=pair, attached=attached, rate=rate, achieved_hz=1000, segments=[segment],
+                       cpu_percent=100 * ticks / hz / 29, p95_ns=1000, p99_ns=1000)
+            workloads.append(row)
+            return row
+
+        def record(label, data):
+            rows.append((label, data))
+
+        with patch.object(benchmark, "workload", workload), patch.object(benchmark, "emit", record):
+            self.assertTrue(benchmark.run_pairs(None, benchmark.ENTRY, "release", include_condition=True))
+        log = serialize(rows)
+        pairs = [v for k, v in rows if k == "PAIR"]
+        conditions = [v for k, v in rows if k == "CONDITION_PAIR"]
+        data = dict(rows)
+        self.assertEqual(check_pairs(workloads, env, conditions, data["CONDITION_SUMMARY"],
+                                     data["CONDITION_GATE"], never=True), (True, False))
+        args = workloads, env, pairs, data["PAIRED_SUMMARY"], data["PERFORMANCE_GATE"]
+        self.assertEqual(check_release_pairs(log, *args), (True, True))
+        with self.assertRaisesRegex(ValueError, "process status"):
+            check_release_pairs(log.replace(b"ALD_GUEST_EXIT=0", b"ALD_GUEST_EXIT=1"), *args)
+
+    def test_condition_success_cannot_override_release_failure(self):
+        with patch.object(benchmark, "paired_windows", side_effect=[False, True]):
+            self.assertFalse(benchmark.run_pairs(None, benchmark.ENTRY, "release", include_condition=True))
+
     def test_direct_only_release_environment(self):
         self.assertTrue(release_environment(direct_env()))
         for virt in ("none", "amazon"):
