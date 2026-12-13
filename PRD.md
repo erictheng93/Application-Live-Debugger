@@ -144,18 +144,18 @@ Phase 1 P1：`&str`（pointer + length，不使用 C 字串規則）、有限單
 
 **核准與介面。** 管理員在政策的 `applications[].approval.debug_file` 選填一個物件，須同時提供絕對路徑 `path` 與檔案完整內容的 `sha256`（64 位十六進位字元）。缺一或格式錯誤時以 `invalid_policy` 拒絕載入政策。原有 `approval.artifact` 仍記錄實際部署 ELF 的 Build-ID 與 SHA-256。Agent 具高權限，解析輸入限管理員核准的檔案，不搜尋 `/usr/lib/debug`、不讀取 `.gnu_debuglink`、不連線至 debuginfod。CLI 與 MCP 的既有解析、擷取操作共用這份核准，請求不得指定或覆寫符號檔。控制面 HTTP API、Dashboard 與符號檔上傳不在本版範圍。
 
-**開啟與隔離。** 註冊時沿用 FR-101，從已固定的程序目錄開啟 `/proc/<pid>/exe` 並保留目標 FD。符號檔路徑沿用 Agent 的 `open_trusted` 與 `protected` 檢查，逐層拒絕符號連結，限 root 擁有且群組與其他使用者不可寫的一般檔案。兩檔各套用既有 ELF 大小上限，先核對各自的 SHA-256，再解析同一份已驗證內容。註冊期間固定符號檔快照，禁止按路徑重開或跨不同摘要重用解析結果。指定檔案驗證失敗時不得改用內嵌 DWARF。
+**開啟與隔離。** 註冊時沿用 FR-101，從已固定的程序目錄開啟 `/proc/<pid>/exe` 並保留目標 FD。符號檔路徑沿用 Agent 的 `open_trusted` 與 `protected` 檢查，逐層拒絕符號連結，限 root 擁有且群組與其他使用者不可寫的一般檔案。兩檔各套用既有 ELF 大小上限，先核對各自的 SHA-256，再解析同一份已驗證內容。註冊期間固定符號檔快照，禁止按路徑重開或跨不同摘要重用解析結果。指定 `debug_file` 時一律以符號檔的 DWARF 解析，即使目標 ELF 內嵌 DWARF。指定檔案驗證失敗時不得改用內嵌 DWARF。
 
 將目標身分驗證與 DWARF 可用性檢查分開。註冊及 Agent 複核目標位址時，允許已配對的目標缺少 `.debug_info`。擴充現有 `parser_guard` 隔離工作程序的單檔輸入，僅傳入已開啟的目標與核准快照，沿用同一套離線解析器、降權、系統呼叫限制、時間與記憶體預算及回覆驗證（SEC-07）。工作程序不得自行開檔，不在高權限程序另建 DWARF 解析途徑。
 
 **位址與掛載。** 符號檔只提供 DWARF，另讀 ELF 中繼資料核對身分及配置。註冊成功前須確認兩檔符合 §2.2，且符號檔、執行中目標 ELF 與核准紀錄的 Build-ID 均非空、逐位元組相同。按名稱一對一比對兩檔所有配置於記憶體的可執行區段（`SHF_ALLOC` 與 `SHF_EXECINSTR` 同時成立，含 `.text`），連結時位址 `sh_addr` 與長度 `sh_size` 均須一致。允許符號檔以 `SHT_NOBITS` 保留區段，不要求區段索引或檔案偏移相同。
 
-DWARF 的函式範圍及候選 PC 須落在已核對的程式碼範圍內。沿用目標的 `build_evidence`，摘要須綁定 strip 後實際部署的 ELF。若完整 strip 移除函式符號，須由同次建置在 strip 前記錄唯一函式名稱、入口及範圍，核對 strip 前後程式碼位址及內容一致後納入核准證據。函式無法唯一識別時回覆 `ambiguous_symbol`，無法獨立驗證返回點時回覆 `unsupported_return_flow`。不得以符號檔的符號表取代上述驗證。Agent 依目標 ELF 唯一可執行且有檔案內容的 `PT_LOAD` 複核 `file_offset = p_offset + (PC − p_vaddr)`，檢查溢位及 `p_filesz` 邊界。指令解碼、返回點複核及 Uprobe 掛載均使用目標執行檔，掛載前重驗程序身分。
+DWARF 的函式範圍及候選 PC 須落在已核對的程式碼範圍內。沿用目標的 `build_evidence`，摘要須綁定 strip 後實際部署的 ELF。若完整 strip 移除函式符號，須由同次建置在 strip 前記錄唯一函式名稱、入口及範圍，核對 strip 前後程式碼位址及內容一致後納入核准證據。此項核對由產生 `build_evidence` 的可信任建置流程負責，Agent 不讀取 strip 前的檔案。Agent 仍以符號檔 DWARF 的函式入口獨立核對證據的入口 PC，不符時回覆 `ambiguous_symbol`。函式無法唯一識別時回覆 `ambiguous_symbol`，無法獨立驗證返回點時回覆 `unsupported_return_flow`。不得以符號檔的符號表取代上述驗證。Agent 依目標 ELF 唯一可執行且有檔案內容的 `PT_LOAD` 複核 `file_offset = p_offset + (PC − p_vaddr)`，檢查溢位及 `p_filesz` 邊界。指令解碼、返回點複核及 Uprobe 掛載均使用目標執行檔，掛載前重驗程序身分。
 
 | 驗收項目 | 測試與預期結果 |
 |---|---|
 | 同一 Build 的真值 | 在 Linux 6.6 x86-64，以同一 PIE Release ELF 執行 `objcopy --only-keep-debug`，再分別產生 `--strip-debug` 與 `--strip-all` 副本。開啟 ASLR，對原檔及兩份配對目標，以相同輸入核對入口參數、原始碼行區域變數及回傳值。依 NFR-01 至少 100 筆已知案例，逐筆核對值與狀態，並確認探針掛在目標 inode 的正確偏移。 |
-| 身分與配置 | 分別使用不同 Build-ID 但摘要已核准的符號檔、同 Build-ID 但 SHA-256 不符的檔案，以及保持 Build-ID 並重新核准摘要後改動 `.text` 位址或長度的檔案。三者均回覆 `build_mismatch`。缺少 Build-ID、程式碼區段缺漏或無法唯一配對亦同。 |
+| 身分與配置 | 分別使用不同 Build-ID 但摘要已核准的符號檔、同 Build-ID 但 SHA-256 不符的檔案，以及保持 Build-ID 並重新核准摘要後改動 `.text` 位址或長度的檔案。三者均回覆 `build_mismatch`。缺少 Build-ID、程式碼區段缺漏或無法唯一配對亦同。另以取自不同建置的入口 PC、但摘要已綁定部署 ELF 的 `build_evidence` 測試 `--strip-all` 目標，須回覆 `ambiguous_symbol`。 |
 | 檔案與隔離 | 指定檔案缺失或無法讀取回覆 `read_failed`，連結或不受信任的路徑回覆 `unauthorized`。註冊後替換路徑不得改變已核准的解析內容。以核准摘要的畸形 DWARF 驗證隔離與 `malformed_dwarf`，解析超限回覆 `resolver_limit`。 |
 | 未指定與禁止探索 | 省略 `debug_file` 時，內嵌 DWARF 仍可擷取。缺少 `.debug_info` 的目標即使有可用的 debuglink、系統符號檔或 debuginfod，也須回覆 `no_debug_info`，確認無探索開檔或網路請求。指定的符號檔若不屬下列不支援格式，但缺少或只有空的 `.debug_info`，亦回覆 `no_debug_info`。 |
 | 不支援的格式 | 本版只接受 `objcopy --only-keep-debug` 產生的單一完整、未壓縮符號檔。分別測試 split DWARF 的 `.dwo`、`.dwp` 與需外部單元的骨架檔，以及 `SHF_COMPRESSED`、GNU `.zdebug_*` 壓縮除錯區段，均回覆新增錯誤碼 `unsupported_debug_format`。摘要驗證後先辨識這些格式，避免誤報缺少 Build-ID 或 DWARF。不得追查外部單元或解壓。隔離工作程序、Agent 與 CLI/MCP 須原樣傳遞此錯誤碼。 |
@@ -299,7 +299,7 @@ Release fixture 必須保留至少一個可驗證局部變數：`opt-level = 3`�
 
 ### 9.1 錯誤及生命週期契約
 
-Session：requested → validated → active → stopping → completed / failed / cancelled / expired；只有確認資源卸載後才宣告 `probe_detached=true`。主要錯誤碼：`unauthorized`、`build_mismatch`、`target_exited`、`ambiguous_symbol`、`no_debug_info`、`optimized_out`、`unsupported_location`、`unsupported_type`、`read_failed`、`quota_exceeded`、`no_hits`、`redacted`。事件狀態與 Session 狀態分開，資料遺失與截斷不可靜默處理。
+Session：requested → validated → active → stopping → completed / failed / cancelled / expired；只有確認資源卸載後才宣告 `probe_detached=true`。主要錯誤碼：`unauthorized`、`build_mismatch`、`target_exited`、`ambiguous_symbol`、`no_debug_info`、`unsupported_debug_format`（FR-113）、`optimized_out`、`unsupported_location`、`unsupported_type`、`read_failed`、`quota_exceeded`、`no_hits`、`redacted`。事件狀態與 Session 狀態分開，資料遺失與截斷不可靜默處理。
 
 ### 9.2 風險及待決事項
 
