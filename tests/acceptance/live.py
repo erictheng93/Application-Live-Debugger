@@ -24,6 +24,7 @@ def unprivileged(uid):
 class Live:
     canaries = (CANARY,)
     agent_output = None
+    registration_error = None
 
     def __init__(self, sample=100, fixture="./ald-fixture", fields=None, public_strings=None, fixture_args=()):
         self.sample = sample
@@ -42,7 +43,7 @@ class Live:
         self.agent = None
         try:
             self.check_ready()
-            artifact = json.loads(subprocess.check_output(["./ald-artifact", self.binary]))
+            artifact = json.loads(subprocess.check_output(["./ald-artifact", "--identity", self.binary]))
             approval = {
                 "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
                 "pid": self.fixture.pid,
@@ -85,7 +86,7 @@ class Live:
             if self.agent.poll() is not None or time.monotonic() > deadline:
                 raise RuntimeError("agent startup failed")
             time.sleep(0.02)
-        self.cli("register", "fixture")
+        self.cli("register", "fixture", error=self.registration_error)
 
     def __exit__(self, *_):
         for proc in (self.agent, self.fixture):

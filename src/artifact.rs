@@ -2,6 +2,7 @@
 use object::{Architecture, BinaryFormat, Object, ObjectKind, ObjectSection, ObjectSegment};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 
 pub const MAX_ELF_BYTES: usize = 256 * 1024 * 1024;
 
@@ -17,7 +18,9 @@ pub struct ArtifactId {
 #[serde(from = "EvidenceInput")]
 pub struct BuildEvidence {
     pub sha256: String,
-    pub distinct_functions: std::collections::BTreeMap<String, u64>,
+    pub distinct_functions: BTreeMap<String, u64>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub function_sizes: BTreeMap<String, u64>,
 }
 
 // Accept the previous manifest format. Its retired return whitelist has no
@@ -26,7 +29,9 @@ pub struct BuildEvidence {
 #[serde(deny_unknown_fields)]
 struct EvidenceInput {
     sha256: String,
-    distinct_functions: std::collections::BTreeMap<String, u64>,
+    distinct_functions: BTreeMap<String, u64>,
+    #[serde(default)]
+    function_sizes: BTreeMap<String, u64>,
     #[serde(default, rename = "non_unwinding_functions")]
     _legacy: Option<Vec<String>>,
 }
@@ -36,6 +41,7 @@ impl From<EvidenceInput> for BuildEvidence {
         Self {
             sha256: input.sha256,
             distinct_functions: input.distinct_functions,
+            function_sizes: input.function_sizes,
         }
     }
 }
@@ -68,24 +74,106 @@ impl BuildEvidence {
     }
 }
 
+fn code_layout<'a>(
+    file: &object::File<'a>,
+) -> Result<BTreeMap<&'a [u8], (u64, u64)>, &'static str> {
+    let mask = object::elf::SHF_ALLOC | object::elf::SHF_EXECINSTR;
+    let mut layout = BTreeMap::new();
+    for section in file.sections() {
+        if matches!(section.flags(), object::SectionFlags::Elf { sh_flags, .. } if sh_flags & mask == mask)
+        {
+            let name = section.name_bytes().map_err(|_| "malformed_elf")?;
+            let start = section.address();
+            let end = start.checked_add(section.size()).ok_or("build_mismatch")?;
+            if name.is_empty() || layout.insert(name, (start, end)).is_some() {
+                return Err("build_mismatch");
+            }
+        }
+    }
+    if !layout.contains_key(b".text".as_slice()) {
+        return Err("build_mismatch");
+    }
+    Ok(layout)
+}
+
 pub struct Artifact<'a> {
     pub id: ArtifactId,
     pub(crate) file: object::File<'a>,
+    pub(crate) debug: Option<object::File<'a>>,
 }
 
 impl<'a> Artifact<'a> {
     pub fn parse(bytes: &'a [u8]) -> Result<Self, &'static str> {
-        Self::parse_expected(bytes, None)
+        Self::parse_expected(bytes, None, false)
     }
 
     /// Check the host-issued content digest before handing any bytes to an ELF parser.
     pub fn parse_approved(bytes: &'a [u8], expected: &ArtifactId) -> Result<Self, &'static str> {
-        Self::parse_expected(bytes, Some(expected))
+        Self::parse_expected(bytes, Some(expected), false)
+    }
+
+    /// Identity only, for preparing approvals before a debug file is paired.
+    pub fn identity(bytes: &[u8]) -> Result<ArtifactId, &'static str> {
+        Ok(Artifact::parse_expected(bytes, None, true)?.id)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn target(
+        bytes: &'a [u8],
+        expected: &ArtifactId,
+        separate: bool,
+    ) -> Result<Self, &'static str> {
+        Self::parse_expected(bytes, Some(expected), separate)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn pair(&mut self, bytes: &'a [u8], digest: &str) -> Result<(), &'static str> {
+        if !hex::encode(Sha256::digest(bytes)).eq_ignore_ascii_case(digest) {
+            return Err("build_mismatch");
+        }
+        let debug = object::File::parse(bytes).map_err(|_| "malformed_elf")?;
+        if debug.format() != BinaryFormat::Elf {
+            return Err("malformed_elf");
+        }
+        for section in debug.sections() {
+            let name = section.name_bytes().map_err(|_| "malformed_elf")?;
+            if name.ends_with(b".dwo")
+                || matches!(
+                    name,
+                    b".debug_cu_index" | b".debug_tu_index" | b".debug_sup" | b".gnu_debugaltlink"
+                )
+                || name.starts_with(b".zdebug_")
+                || name.starts_with(b".debug_")
+                    && matches!(section.flags(), object::SectionFlags::Elf { sh_flags, .. } if sh_flags & object::elf::SHF_COMPRESSED == object::elf::SHF_COMPRESSED)
+            {
+                return Err("unsupported_debug_format");
+            }
+        }
+        if debug
+            .section_by_name(".debug_info")
+            .is_none_or(|s| s.size() == 0)
+        {
+            return Err("no_debug_info");
+        }
+        self.debug = Some(debug);
+        self.check_debug_units()?;
+        let debug = self.debug.as_ref().ok_or("no_debug_info")?;
+        if debug.architecture() != self.file.architecture()
+            || !debug.is_little_endian()
+            || debug.kind() != self.file.kind()
+            || debug.build_id().map_err(|_| "malformed_elf")?
+                != self.file.build_id().map_err(|_| "malformed_elf")?
+            || code_layout(debug)? != code_layout(&self.file)?
+        {
+            return Err("build_mismatch");
+        }
+        Ok(())
     }
 
     fn parse_expected(
         bytes: &'a [u8],
         expected: Option<&ArtifactId>,
+        separate: bool,
     ) -> Result<Self, &'static str> {
         if bytes.len() > MAX_ELF_BYTES {
             return Err("artifact_too_large");
@@ -106,10 +194,15 @@ impl<'a> Artifact<'a> {
             .build_id()
             .map_err(|_| "malformed_elf")?
             .filter(|id| !id.is_empty() && id.len() <= 64)
-            .ok_or("missing_build_id")?;
-        if file
-            .section_by_name(".debug_info")
-            .is_none_or(|section| section.size() == 0)
+            .ok_or(if separate {
+                "build_mismatch"
+            } else {
+                "missing_build_id"
+            })?;
+        if !separate
+            && file
+                .section_by_name(".debug_info")
+                .is_none_or(|section| section.size() == 0)
         {
             return Err("no_debug_info");
         }
@@ -117,7 +210,11 @@ impl<'a> Artifact<'a> {
             build_id: hex::encode(build_id),
             sha256,
         };
-        let image = Self { file, id };
+        let image = Self {
+            file,
+            id,
+            debug: None,
+        };
         if let Some(expected) = expected {
             image.verify(expected)?;
         }
@@ -130,6 +227,17 @@ impl<'a> Artifact<'a> {
         } else {
             Err("build_mismatch")
         }
+    }
+
+    pub(crate) fn check_code(&self, start: u64, end: u64) -> Result<(), &'static str> {
+        if start >= end
+            || !code_layout(&self.file)?
+                .values()
+                .any(|&(lo, hi)| lo <= start && end <= hi)
+        {
+            return Err("invalid_pc");
+        }
+        Ok(())
     }
 
     /// Convert a link-time instruction address to an executable, file-backed offset.
@@ -152,6 +260,9 @@ impl<'a> Artifact<'a> {
             if let Some(delta) = pc.checked_sub(segment.address()).filter(|d| *d < size) {
                 if offset.is_some() {
                     return Err("ambiguous_location");
+                }
+                if length > size - delta {
+                    return Err("invalid_pc");
                 }
                 let pos = base.checked_add(delta).ok_or("malformed_elf")?;
                 let bytes = segment
@@ -177,6 +288,7 @@ mod tests {
         };
         let mut evidence = BuildEvidence {
             sha256: "digest".into(),
+            function_sizes: BTreeMap::new(),
             distinct_functions: [("a::f".into(), 1), ("b::f".into(), 2)].into(),
         };
         assert_eq!(

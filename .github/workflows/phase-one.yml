@@ -157,6 +157,11 @@ jobs:
         continue-on-error: true
         run: |
           tests/session-e2e.sh 2>&1 | tee target/release-evidence/e2e.log
+      - name: FR-113 separate DWARF
+        id: separate_dwarf
+        continue-on-error: true
+        run: |
+          tests/separate-dwarf.sh 2>&1 | tee target/release-evidence/separate-dwarf.log
       - name: uprobe_multi link and PID scoping
         id: link
         continue-on-error: true

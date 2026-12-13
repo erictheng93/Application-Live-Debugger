@@ -6,11 +6,17 @@ use std::{env, fs::OpenOptions, io::Read, process::ExitCode};
 
 fn run() -> Result<(), &'static str> {
     let mut args = env::args_os().skip(1);
-    let usage = "usage: ald-artifact ELF [FUNCTION VARIABLE [LINE]]";
+    let usage = "usage: ald-artifact ELF [FUNCTION VARIABLE [LINE]] | ald-artifact --identity ELF";
     let path = args.next().ok_or(usage)?;
+    let identity_only = path == "--identity";
+    let path = if identity_only {
+        args.next().ok_or(usage)?
+    } else {
+        path
+    };
     let lookup = match (args.next(), args.next(), args.next(), args.next()) {
         (None, None, None, None) => None,
-        (Some(f), Some(v), line, None) => {
+        (Some(f), Some(v), line, None) if !identity_only => {
             let line = line
                 .map(|n| {
                     n.to_str()
@@ -71,6 +77,13 @@ fn run() -> Result<(), &'static str> {
     };
     #[cfg(target_os = "linux")]
     application_live_debugger::parser_guard::confine_offline()?;
+    if identity_only {
+        println!(
+            "{}",
+            serde_json::to_string(&Artifact::identity(&bytes)?).map_err(|_| "encode_failed")?
+        );
+        return Ok(());
+    }
     let image = Artifact::parse(&bytes)?;
     let output = match lookup {
         None => serde_json::to_string(&image.id),

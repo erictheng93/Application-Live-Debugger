@@ -7,7 +7,7 @@ Application Live Debugger 讓開發與維運人員不用重啟或修改程式碼
 
 ## 支援範圍與限制
 
-- 目標程式須為 little-endian x86-64、保留完整 DWARF 的單一 ELF。驗收基線為 Linux 6.6 LTS。探針的核心版本檢查接受 6.6 系列的 6.6.35 起，或 Linux 6.10 以上，另須通過 BTF 配置檢查。[探針執行條件](probe/README.md)
+- 目標程式須為 little-endian x86-64 ELF。完整 DWARF 可內嵌，或由管理員[指定同一建置的獨立符號檔](docs/operations.md#分離式-dwarf-fr-113)。驗收基線為 Linux 6.6 LTS。探針的核心版本檢查接受 6.6 系列的 6.6.35 起，或 Linux 6.10 以上，另須通過 BTF 配置檢查。[探針執行條件](probe/README.md)
 - 每個 session 最多擷取 100 筆事件、最長 30 秒，先達到任一上限即停止。
 - 五個內建探針（`http`、`sql`、`sync`、`future`、`future_terminal`）都需要應用程式事先埋入對應的 marker。
 - 支援 8、16、32、64 位元的有號與無號整數、布林、C 字串、Rust `String`／`&str`，以及元素寬度為 16、32 或 64 位元的整數 `Vec`（最多 16 個元素）。字串須經逐欄位授權才會顯示內容。

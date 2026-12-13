@@ -17,7 +17,7 @@ pub const SESSION_STATES: &[&str] = &[
 ];
 
 /// The only codes a client can receive, as an error or as a session `reason`.
-/// The first twelve are PRD §9.1; the rest add information the PRD list lacks.
+/// The first thirteen are PRD §9.1; the rest add information the PRD list lacks.
 /// Internal causes are kept verbatim in the audit trail and reach clients as
 /// `agent_failed` (see [`wire_code`]).
 pub const ERROR_CODES: &[&str] = &[
@@ -27,6 +27,7 @@ pub const ERROR_CODES: &[&str] = &[
     "target_exited",
     "ambiguous_symbol",
     "no_debug_info",
+    "unsupported_debug_format",
     "optimized_out",
     "unsupported_location",
     "unsupported_type",
@@ -310,6 +311,7 @@ mod tests {
             "target_exited",
             "ambiguous_symbol",
             "no_debug_info",
+            "unsupported_debug_format",
             "optimized_out",
             "unsupported_location",
             "unsupported_type",
@@ -319,7 +321,7 @@ mod tests {
             "redacted",
         ];
         assert_eq!(&ERROR_CODES[..prd.len()], prd);
-        assert_eq!(ERROR_CODES.len(), 45);
+        assert_eq!(ERROR_CODES.len(), 46);
         let unique: std::collections::HashSet<_> = ERROR_CODES.iter().collect();
         assert_eq!(unique.len(), ERROR_CODES.len());
         // A crashed or misbehaving resolver is distinguishable from an agent failure.

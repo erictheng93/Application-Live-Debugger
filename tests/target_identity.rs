@@ -33,6 +33,7 @@ fn approval(pid: u32, elf: &Path) -> Approval {
         start_time_ticks: ticks.parse().unwrap(),
         gid: None,
         build_evidence: None,
+        debug_file: None,
         artifact: Artifact::parse(&fs::read(elf).unwrap()).unwrap().id,
     }
 }
