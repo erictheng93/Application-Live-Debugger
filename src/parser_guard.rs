@@ -71,7 +71,9 @@ pub fn resolve(
         }),
     };
     let parsed = invoke(target, query)?.ok_or("invalid_response")?;
-    if !matches!(field.location, Location::SourceLine { .. }) && parsed.pc != approved_pc {
+    // Entry parameters can become readable only at prologue_end. The resolver
+    // checks the DWARF body start against approved_pc before choosing that site.
+    if returns && parsed.pc != approved_pc {
         return Err("invalid_pc");
     }
     target.revalidate()?;
