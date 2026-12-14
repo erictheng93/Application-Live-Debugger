@@ -61,7 +61,7 @@ install -D -o root -g root -m 0644 fixture.debug /var/lib/ald/symbols/fixture.de
 
 檔案缺失回覆 `read_failed`，路徑不受信任回覆 `unauthorized`，配對或摘要不符回覆 `build_mismatch`。缺少 DWARF 回覆 `no_debug_info`，畸形資料回覆 `malformed_dwarf`。不支援 split DWARF（骨架、`.dwo`、`.dwp`）或壓縮除錯區段，均回覆 `unsupported_debug_format`。
 
-**記憶體預算**　每個已註冊的 application 都會在 Agent 中常駐一份部署檔快照。指定分離式符號檔時，Agent 也會保留符號檔快照，每個 application 的最壞情況估算由 256 MiB 增至約 768 MiB。若註冊滿 32 個 application，全部使用分離式符號檔時估計最多約 24 GiB，全部使用內嵌 DWARF 時則為 8 GiB。
+**記憶體預算**　每個已註冊的 application 都會在 Agent 中常駐一份部署檔快照。指定分離式符號檔時，Agent 將符號檔串流寫入同一份快照，兩檔各保留一份，每個 application 的快照最多約 512 MiB。若註冊滿 32 個 application，全部使用分離式符號檔時估計最多約 16 GiB，全部使用內嵌 DWARF 時則為 8 GiB。
 
 **解析限制**　部署檔與符號檔的單檔上限各為 256 MiB，但隔離程序的 512 MiB 位址空間還須容納程序本身與解析資料。兩檔合計超過約 400 MiB 時就可能回覆 `resolver_limit`，實際可用額度依解析需求而異。超過解析時間預算也會回覆 `resolver_limit`。
 

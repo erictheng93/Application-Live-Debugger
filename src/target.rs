@@ -49,7 +49,7 @@ pub fn open_trusted(path: &Path, directory: bool) -> Result<File> {
     Ok(parent)
 }
 
-pub fn protected(path: &Path, limit: usize) -> Result<Vec<u8>> {
+fn protected_file(path: &Path, limit: usize) -> Result<File> {
     let file = open_trusted(path, false)?;
     let meta = file.metadata().map_err(|_| "read_failed")?;
     if !meta.is_file() || meta.uid() != 0 || meta.mode() & 0o022 != 0 {
@@ -58,6 +58,11 @@ pub fn protected(path: &Path, limit: usize) -> Result<Vec<u8>> {
     if meta.len() > limit as u64 {
         return Err("file_too_large");
     }
+    Ok(file)
+}
+
+pub fn protected(path: &Path, limit: usize) -> Result<Vec<u8>> {
+    let file = protected_file(path, limit)?;
     let mut bytes = Vec::new();
     file.take(limit as u64 + 1)
         .read_to_end(&mut bytes)
@@ -111,10 +116,30 @@ impl Approval {
     }
 }
 
+enum Image {
+    Embedded(Vec<u8>),
+    Paired {
+        file: File,
+        mapping: usize,
+        len: usize,
+    },
+}
+
+impl Drop for Image {
+    fn drop(&mut self) {
+        if let Self::Paired { mapping, len, .. } = self {
+            // SAFETY: this image owns the mapping and all borrows have ended.
+            unsafe {
+                libc::munmap(*mapping as *mut _, *len);
+            }
+        }
+    }
+}
+
 // Preserve the worker's three-descriptor sandbox. Its read-only stdin contains
 // the target followed by the approved debug bytes, with a trusted split point.
-fn snapshot(elf: &[u8], debug: &DebugFile) -> Result<File> {
-    let data = protected(&debug.path, MAX_ELF_BYTES).map_err(|e| match e {
+fn snapshot(elf: Vec<u8>, debug: &DebugFile) -> Result<Image> {
+    let mut data = protected_file(&debug.path, MAX_ELF_BYTES).map_err(|e| match e {
         "untrusted_path" | "untrusted_file" => "unauthorized",
         "file_too_large" => "resolver_limit",
         _ => "read_failed",
@@ -130,15 +155,53 @@ fn snapshot(elf: &[u8], debug: &DebugFile) -> Result<File> {
         return Err("resolver_unavailable");
     }
     let mut file = unsafe { File::from_raw_fd(fd) };
-    file.write_all(elf)
-        .and_then(|_| file.write_all(&data))
-        .map_err(|_| "resolver_limit")?;
+    let len = elf.len();
+    file.write_all(&elf).map_err(|_| "resolver_limit")?;
+    drop(elf);
+    // Recheck the limit while copying in case the file grew after stat.
+    let mut remaining = MAX_ELF_BYTES;
+    let mut buffer = [0; 16384];
+    loop {
+        let n = match data.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err("read_failed"),
+        };
+        remaining = remaining.checked_sub(n).ok_or("resolver_limit")?;
+        file.write_all(&buffer[..n]).map_err(|_| "resolver_limit")?;
+    }
     let seals = libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
     // SAFETY: file owns fd and F_ADD_SEALS takes an integer mask.
     if unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, seals) } < 0 {
         return Err("resolver_unavailable");
     }
-    Ok(file)
+    // SAFETY: the sealed file contains len validated ELF bytes at offset zero.
+    let mapping = unsafe {
+        libc::mmap(
+            ptr::null_mut(),
+            len,
+            libc::PROT_READ,
+            libc::MAP_SHARED,
+            fd,
+            0,
+        )
+    };
+    if mapping == libc::MAP_FAILED {
+        return Err("resolver_unavailable");
+    }
+    if mapping.is_null() {
+        // SAFETY: address zero is a valid mmap result but cannot back a Rust slice.
+        unsafe {
+            libc::munmap(mapping, len);
+        }
+        return Err("resolver_unavailable");
+    }
+    Ok(Image::Paired {
+        file,
+        mapping: mapping as usize,
+        len,
+    })
 }
 
 /// Held for the full lifetime of a registration, including any active probes.
@@ -146,8 +209,7 @@ pub struct Target {
     approval: Approval,
     process: File,
     executable: File,
-    bytes: Vec<u8>,
-    snapshot: Option<File>,
+    image: Image,
     exec_marker: ExecMarker,
 }
 
@@ -179,20 +241,18 @@ impl Target {
             .read_to_end(&mut bytes)
             .map_err(proc_error)?;
         Artifact::target(&bytes, &approval.artifact, approval.debug_file.is_some())?;
-        let snapshot = approval
-            .debug_file
-            .as_ref()
-            .map(|debug| snapshot(&bytes, debug))
-            .transpose()?;
+        let image = match &approval.debug_file {
+            Some(debug) => snapshot(bytes, debug)?,
+            None => Image::Embedded(bytes),
+        };
         let target = Self {
             approval,
             process,
             executable,
-            bytes,
+            image,
             exec_marker,
-            snapshot,
         };
-        if target.snapshot.is_some() {
+        if target.approval.debug_file.is_some() {
             crate::parser_guard::validate_pair(&target)?;
         }
         target.revalidate_for_attach()?;
@@ -239,11 +299,21 @@ impl Target {
         fd_path(&self.executable)
     }
     pub(crate) fn parser_input(&self) -> Result<File> {
-        File::open(fd_path(self.snapshot.as_ref().unwrap_or(&self.executable)))
-            .map_err(|_| "target_exited")
+        let input = match &self.image {
+            Image::Embedded(_) => &self.executable,
+            Image::Paired { file, .. } => file,
+        };
+        File::open(fd_path(input)).map_err(|_| "target_exited")
     }
     pub fn artifact_bytes(&self) -> &[u8] {
-        &self.bytes
+        match &self.image {
+            Image::Embedded(bytes) => bytes,
+            // SAFETY: seals prevent writes and truncation. The read-only ELF
+            // mapping covers only the target and lives as long as the borrow.
+            Image::Paired { mapping, len, .. } => unsafe {
+                std::slice::from_raw_parts(*mapping as *const u8, *len)
+            },
+        }
     }
 }
 
