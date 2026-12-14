@@ -5,17 +5,75 @@ use crate::artifact::{Artifact, ArtifactId, BuildEvidence, MAX_ELF_BYTES};
 use perf_event_open_sys::{bindings as perf, perf_event_open};
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::{self, File},
-    io::{self, Read},
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
     os::{
         fd::{AsRawFd, FromRawFd},
-        unix::fs::MetadataExt,
+        unix::fs::{MetadataExt, OpenOptionsExt},
     },
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     ptr,
 };
 
 type Result<T> = std::result::Result<T, &'static str>;
+
+pub fn open_trusted(path: &Path, directory: bool) -> Result<File> {
+    let absolute = std::path::absolute(path).map_err(|_| "untrusted_path")?;
+    let mut parent = File::open("/").map_err(|_| "open_failed")?;
+    let mut components = absolute.components().peekable();
+    while let Some(component) = components.next() {
+        let name = match component {
+            Component::RootDir | Component::CurDir => continue,
+            Component::Normal(name) => name,
+            _ => return Err("untrusted_path"),
+        };
+        let last = components.peek().is_none();
+        let want_dir = !last || directory;
+        let at = PathBuf::from(format!("/proc/self/fd/{}", parent.as_raw_fd())).join(name);
+        let flags =
+            libc::O_NOFOLLOW | libc::O_NONBLOCK | if want_dir { libc::O_DIRECTORY } else { 0 };
+        parent = OpenOptions::new()
+            .read(true)
+            .custom_flags(flags)
+            .open(at)
+            .map_err(|e| match e.raw_os_error() {
+                Some(libc::ELOOP | libc::ENOTDIR) => "untrusted_path",
+                _ => "open_failed",
+            })?;
+        let meta = parent.metadata().map_err(|_| "read_failed")?;
+        let sticky_ancestor = !last && meta.is_dir() && meta.mode() & 0o1000 != 0;
+        if meta.uid() != 0 || meta.mode() & 0o022 != 0 && !sticky_ancestor {
+            return Err("untrusted_path");
+        }
+    }
+    Ok(parent)
+}
+
+pub fn protected(path: &Path, limit: usize) -> Result<Vec<u8>> {
+    let file = open_trusted(path, false)?;
+    let meta = file.metadata().map_err(|_| "read_failed")?;
+    if !meta.is_file() || meta.uid() != 0 || meta.mode() & 0o022 != 0 {
+        return Err("untrusted_file");
+    }
+    if meta.len() > limit as u64 {
+        return Err("file_too_large");
+    }
+    let mut bytes = Vec::new();
+    file.take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "read_failed")?;
+    if bytes.len() > limit {
+        return Err("file_too_large");
+    }
+    Ok(bytes)
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DebugFile {
+    pub path: PathBuf,
+    pub sha256: String,
+}
 
 /// Issued by the host administrator and never accepted from diagnostic clients.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -30,8 +88,57 @@ pub struct Approval {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gid: Option<u32>,
     pub artifact: ArtifactId,
+    #[serde(
+        default,
+        deserialize_with = "debug_file",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub debug_file: Option<DebugFile>,
     #[serde(default)]
     pub build_evidence: Option<BuildEvidence>,
+}
+
+// Only omission opts into embedded DWARF. An explicit null is a policy error.
+fn debug_file<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<DebugFile>, D::Error> {
+    DebugFile::deserialize(d).map(Some)
+}
+
+impl Approval {
+    pub fn debug_digest(&self) -> Option<&str> {
+        self.debug_file.as_ref().map(|d| d.sha256.as_str())
+    }
+}
+
+// Preserve the worker's three-descriptor sandbox. Its read-only stdin contains
+// the target followed by the approved debug bytes, with a trusted split point.
+fn snapshot(elf: &[u8], debug: &DebugFile) -> Result<File> {
+    let data = protected(&debug.path, MAX_ELF_BYTES).map_err(|e| match e {
+        "untrusted_path" | "untrusted_file" => "unauthorized",
+        "file_too_large" => "resolver_limit",
+        _ => "read_failed",
+    })?;
+    // SAFETY: the name is NUL terminated and the returned descriptor is new.
+    let fd = unsafe {
+        libc::memfd_create(
+            c"ald-pair".as_ptr(),
+            libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+        )
+    };
+    if fd < 0 {
+        return Err("resolver_unavailable");
+    }
+    let mut file = unsafe { File::from_raw_fd(fd) };
+    file.write_all(elf)
+        .and_then(|_| file.write_all(&data))
+        .map_err(|_| "resolver_limit")?;
+    let seals = libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
+    // SAFETY: file owns fd and F_ADD_SEALS takes an integer mask.
+    if unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, seals) } < 0 {
+        return Err("resolver_unavailable");
+    }
+    Ok(file)
 }
 
 /// Held for the full lifetime of a registration, including any active probes.
@@ -40,6 +147,7 @@ pub struct Target {
     process: File,
     executable: File,
     bytes: Vec<u8>,
+    snapshot: Option<File>,
     exec_marker: ExecMarker,
 }
 
@@ -70,14 +178,23 @@ impl Target {
             .take(MAX_ELF_BYTES as u64 + 1)
             .read_to_end(&mut bytes)
             .map_err(proc_error)?;
-        Artifact::parse_approved(&bytes, &approval.artifact)?;
+        Artifact::target(&bytes, &approval.artifact, approval.debug_file.is_some())?;
+        let snapshot = approval
+            .debug_file
+            .as_ref()
+            .map(|debug| snapshot(&bytes, debug))
+            .transpose()?;
         let target = Self {
             approval,
             process,
             executable,
             bytes,
             exec_marker,
+            snapshot,
         };
+        if target.snapshot.is_some() {
+            crate::parser_guard::validate_pair(&target)?;
+        }
         target.revalidate_for_attach()?;
         Ok(target)
     }
@@ -120,6 +237,10 @@ impl Target {
     }
     pub fn executable_path(&self) -> PathBuf {
         fd_path(&self.executable)
+    }
+    pub(crate) fn parser_input(&self) -> Result<File> {
+        File::open(fd_path(self.snapshot.as_ref().unwrap_or(&self.executable)))
+            .map_err(|_| "target_exited")
     }
     pub fn artifact_bytes(&self) -> &[u8] {
         &self.bytes

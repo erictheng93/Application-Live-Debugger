@@ -693,10 +693,50 @@ fn decode_return_offsets(
     Ok(exits)
 }
 
-impl Artifact<'_> {
+impl<'a> Artifact<'a> {
+    fn dwarf(&self) -> Result<g::Dwarf<Reader<'a>>> {
+        g::Dwarf::load(|id: g::SectionId| {
+            let data = match self
+                .debug
+                .as_ref()
+                .unwrap_or(&self.file)
+                .section_by_name(id.name())
+            {
+                Some(section) => section.data().map_err(|_| "malformed_elf")?,
+                None => &[],
+            };
+            Ok::<_, &'static str>(Reader::new(data, LittleEndian))
+        })
+    }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn check_debug_units(&self) -> Result<()> {
+        let dwarf = self.dwarf()?;
+        let mut units = dwarf.units();
+        while let Some(header) = units.next().map_err(dwarf_err)? {
+            if matches!(
+                header.type_(),
+                g::UnitType::Skeleton(_)
+                    | g::UnitType::SplitCompilation(_)
+                    | g::UnitType::SplitType { .. }
+            ) {
+                return Err("unsupported_debug_format");
+            }
+            let unit = dwarf.unit(header).map_err(dwarf_err)?;
+            if unit.dwo_id.is_some() || unit.dwo_name().map_err(dwarf_err)?.is_some() {
+                return Err("unsupported_debug_format");
+            }
+        }
+        Ok(())
+    }
+
     /// Independently derive return offsets from the approved ELF symbol extent.
     /// The sandbox worker also cross-checks that extent against its DWARF range.
-    pub(crate) fn return_offsets(&self, entry: u64, dwarf_end: Option<u64>) -> Result<Vec<u64>> {
+    pub(crate) fn return_offsets(
+        &self,
+        entry: u64,
+        dwarf_end: Option<u64>,
+        approved_size: Option<u64>,
+    ) -> Result<Vec<u64>> {
         let mut extent = None;
         let mut budget = 2_000_000;
         for symbol in self.file.symbols().chain(self.file.dynamic_symbols()) {
@@ -714,7 +754,13 @@ impl Artifact<'_> {
                 }
             }
         }
-        let (_, size) = extent.ok_or("unsupported_return_flow")?;
+        let size = extent
+            .map(|(_, size)| size)
+            .or(approved_size)
+            .ok_or("unsupported_return_flow")?;
+        if approved_size.is_some_and(|s| s != size) {
+            return Err("unsupported_return_flow");
+        }
         if size == 0 || size > MAX_RETURN_BODY_BYTES {
             return Err("resolver_limit");
         }
@@ -838,13 +884,7 @@ impl Artifact<'_> {
             return Err("unsupported_location");
         }
         let (canonical, approved_pc) = BuildEvidence::site(evidence, &self.id, function_name)?;
-        let dwarf = g::Dwarf::load(|id: g::SectionId| {
-            let data = match self.file.section_by_name(id.name()) {
-                Some(section) => section.data().map_err(|_| "malformed_elf")?,
-                None => &[],
-            };
-            Ok::<_, &'static str>(Reader::new(data, LittleEndian))
-        })?;
+        let dwarf = self.dwarf()?;
         let mut budget = 2_000_000;
         let mut units = dwarf.units();
         let mut target = None;
@@ -925,14 +965,24 @@ impl Artifact<'_> {
                 return Err("ambiguous_symbol");
             }
         }
-        if symbol_name.is_none() {
+        let approved_size = if self.debug.is_some() {
+            self.check_code(body.start, body.end)?;
+            evidence
+                .and_then(|e| e.function_sizes.get(canonical))
+                .copied()
+        } else {
+            None
+        };
+        if symbol_name.is_none() && approved_size.is_none()
+            || approved_size.is_some_and(|n| body.start.checked_add(n) != Some(body.end))
+        {
             return Err("ambiguous_symbol");
         }
         if matches!(location, Location::FunctionReturn {}) {
             if variable != "$return" {
                 return Err("unavailable");
             }
-            let return_offsets = self.return_offsets(body.start, Some(body.end))?;
+            let return_offsets = self.return_offsets(body.start, Some(body.end), approved_size)?;
             let (type_name, byte_width, value_type) = scalar_type(&dwarf, &unit, &function, false)?;
             return Ok(Resolution {
                 members: None,

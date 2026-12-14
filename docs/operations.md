@@ -36,6 +36,37 @@
 
 建置端須提供核准函式的完整名稱與連結時入口 PC。上例的 104416 僅適用於產生該位址的 fixture。由可信任建置流程確認涉及的編譯單元停用函式合併、連結器停用 ICF，並為最終 ELF 的 SHA-256 產生 `build_evidence`。管理員從該流程取得並核准紀錄。缺少證據、同址有多個函式符號或無法核對唯一名稱時，擷取回覆 `ambiguous_symbol`。若提供的 `build_evidence.sha256` 與 ELF 的 SHA-256 不符，回覆 `build_mismatch`。離線 `ald-artifact ELF FUNCTION VARIABLE` 從 `ELF.ald-build.json` 讀取同格式的建置紀錄。
 
+### 分離式 DWARF（FR-113）
+
+若部署時會 strip，請在同一次可信任建置中保留原始 ELF，先匯出一份完整、未壓縮的符號檔。以下以驗收 fixture 為例，證據產生腳本需要 Rust 的 `llvm-tools`。
+
+```sh
+objcopy --only-keep-debug ald-fixture fixture.debug
+objcopy --strip-all ald-fixture deployed
+tests/acceptance/build-evidence.sh ald-fixture 'fixture_quantity ald_fixture::calculate_total' deployed
+ald-artifact --identity deployed
+sha256sum fixture.debug
+install -D -o root -g root -m 0644 fixture.debug /var/lib/ald/symbols/fixture.debug
+```
+
+將 `--identity` 輸出填入 `approval.artifact`，將 `deployed.ald-build.json` 填入 `approval.build_evidence`。腳本核對 strip 前後的 Build-ID、可執行區段位址與內容，從原檔取得唯一入口及函式長度（`function_sizes`，單位為位元組），摘要則綁定部署檔。完整 strip 後若缺少唯一入口與範圍，解析回覆 `ambiguous_symbol`。無法獨立驗證返回點時回覆 `unsupported_return_flow`。
+
+在同一個 `approval` 物件加入以下欄位，將占位文字換成符號檔的 64 位十六進位摘要。路徑須為絕對路徑，禁止符號連結，檔案限 root 擁有且群組與其他人不可寫。格式錯誤會以 `invalid_policy` 拒絕政策。
+
+```json
+"debug_file": {"path": "/var/lib/ald/symbols/fixture.debug", "sha256": "<fixture.debug 的 SHA-256>"}
+```
+
+註冊時 Agent 固定快照，在隔離程序核對摘要、Build-ID 與可執行區段配置。更換檔案須更新核准並重新註冊。即使目標內嵌 DWARF，指定後也只用符號檔解析，驗證失敗即拒絕。探針仍掛在部署檔。省略時只用內嵌 DWARF，不探索 debuglink、系統目錄或 debuginfod。CLI 與 MCP 沿用原操作，不能覆寫路徑或摘要。稽核的註冊、掛載與停止紀錄以 `sha256` 和 `debug_sha256` 分別記錄部署檔和符號檔摘要，不記符號檔路徑。
+
+檔案缺失回覆 `read_failed`，路徑不受信任回覆 `unauthorized`，配對或摘要不符回覆 `build_mismatch`。缺少 DWARF 回覆 `no_debug_info`，畸形資料回覆 `malformed_dwarf`。不支援 split DWARF（骨架、`.dwo`、`.dwp`）或壓縮除錯區段，均回覆 `unsupported_debug_format`。
+
+**記憶體預算**　每個已註冊的 application 都會在 Agent 中常駐一份部署檔快照。指定分離式符號檔時，Agent 也會保留符號檔快照，每個 application 的最壞情況估算由 256 MiB 增至約 768 MiB。若註冊滿 32 個 application，全部使用分離式符號檔時估計最多約 24 GiB，全部使用內嵌 DWARF 時則為 8 GiB。
+
+**解析限制**　部署檔與符號檔的單檔上限各為 256 MiB，但隔離程序的 512 MiB 位址空間還須容納程序本身與解析資料。兩檔合計超過約 400 MiB 時就可能回覆 `resolver_limit`，實際可用額度依解析需求而異。超過解析時間預算也會回覆 `resolver_limit`。
+
+執行 `tests/separate-dwarf.sh` 可在 Linux 6.6 客體重跑驗收。
+
 ### 查詢可用變數（FR-112）
 
 執行 `ald fields` 或呼叫無參數的 MCP 工具 `list_approved_fields`。`applications` 陣列只列出政策中 `actor_uid` 符合 socket 對端 UID 的項目。各項包含 `application_id`、`registered`、`adapter_version`（政策省略時為 `null`），以及各核准欄位的 `function`、`variable`、`location`。

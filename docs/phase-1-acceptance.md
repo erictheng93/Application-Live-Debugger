@@ -71,6 +71,7 @@ fixture 一律以 PIE 建置。矩陣現在斷言每個 fixture 為 `ET_DYN`、�
 | FR-106、FR-111、SEC-02–04 | 正負整數、各位寬、布林、核准 C 字串、無效指標、截斷、未核准內容與 canary 在 CLI、MCP、稽核的輸出邊界 | `tests/session-e2e.sh`、`probe/check-kernel.sh` |
 | FR-108–110、SEC-05–06、NFR-02 | 版本化有限計畫、每 session 的 kernel tickets、ring drops、每程序五個探針配額、期限、取消、SIGKILL 與 SIGSTOP 清理 | `cargo test --manifest-path probe/Cargo.toml`、`tests/session-e2e.sh` |
 | FR-112、SEC-08 | CLI 註冊與解析、MCP stdio 工具及 Unix socket 對端 UID 驗證。解析程序停滯時可查詢與取消，稽核儲存故障時仍會卸載 | `tests/session-e2e.sh`、`tests/agent-control.sh` |
+| FR-113 | PR #8 的 CI 驗證內嵌 DWARF 原檔，以及搭配分離式符號檔的 `--strip-debug`、`--strip-all` 部署檔。三種目標各擷取 300 筆，全部符合 fixture 真值。指定符號檔後不退回內嵌 DWARF，18 個拒絕案例均回覆預期錯誤碼。 | `tests/separate-dwarf.sh` |
 | SEC-07、NFR-07 | 受限解析程序、格式與運算元負向測試、錯誤回應去除原始輸入、拒絕跨 UID 與任意位址 | `tests/parser-guard.sh`、`cargo test --locked`、`tests/session-e2e.sh` |
 | SEC-09、NFR-05–06 | 鎖定工具鏈、主程式與探針各自的 Cargo.lock、RustSec 與授權掃描、CycloneDX SBOM、產物雜湊 | `scripts/release/supply-chain.sh`、`scripts/release/checksums.sh`、`.github/workflows/phase-one.yml` |
 
@@ -97,7 +98,7 @@ fixture 一律以 PIE 建置。矩陣現在斷言每個 fixture 為 `ET_DYN`、�
 
 ## 相容性
 
-完整 DWARF、PIE、x86-64 little-endian 為本次測試組合。O1、O2、O3 均有入口、返回與原始碼行的成功案例。O0 的 stack home 在 prologue 寫入前回報 `unavailable`，同一行有多段不連續 PC 則回報 `ambiguous_location`。FR-107 支援可驗證所有 ret 的同步函式，包含 panic=unwind 建置。直接跳出函式回報 `unsupported_tail_call`；間接跳轉及無法證明的返回流程回報 `unsupported_return_flow`。部署時須提供相符的核心 BTF、可用的 uprobe / kprobe PMU，以及所有可能 CPU 上的憑證撤銷監控。政策中函式或變數名稱含敏感字詞（含完整單字 `key`、`session`、`auth`、`card`、`pin` 等）即拒絕整份政策，沒有例外機制，agent 於 stderr 以 `sensitive_field: 函式.變數` 指出該欄位；`cache_key`、`session_id` 這類常見名稱在 Phase 1 無法擷取，例外核准併入 FR-304。Phase 1 的 P1 項目中，`&str`、通用單層 `&T`、獨立符號檔、更多 CFI 規則及 LTO 組合保留至後續驗證。ARM64、非同步函式與 Web Dashboard 屬後續階段。
+完整 DWARF、PIE、x86-64 little-endian 為本次測試組合。O1、O2、O3 均有入口、返回與原始碼行的成功案例。O0 的 stack home 在 prologue 寫入前回報 `unavailable`，同一行有多段不連續 PC 則回報 `ambiguous_location`。FR-107 支援可驗證所有 ret 的同步函式，包含 panic=unwind 建置。直接跳出函式回報 `unsupported_tail_call`；間接跳轉及無法證明的返回流程回報 `unsupported_return_flow`。部署時須提供相符的核心 BTF、可用的 uprobe / kprobe PMU，以及所有可能 CPU 上的憑證撤銷監控。政策中函式或變數名稱含敏感字詞（含完整單字 `key`、`session`、`auth`、`card`、`pin` 等）即拒絕整份政策，沒有例外機制，agent 於 stderr 以 `sensitive_field: 函式.變數` 指出該欄位；`cache_key`、`session_id` 這類常見名稱在 Phase 1 無法擷取，例外核准併入 FR-304。Phase 1 的 P1 項目中，`&str`、通用單層 `&T`、更多 CFI 規則及 LTO 組合保留至後續驗證。ARM64、非同步函式與 Web Dashboard 屬後續階段。
 
 ## 直接執行的 count-only 對照
 

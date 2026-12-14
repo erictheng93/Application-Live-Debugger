@@ -5,17 +5,17 @@ use application_live_debugger::{
     protocol::{Command, Reply, Request, Response, read_frame, wire_code, write_frame},
     request::{Field, Location},
     resolver::Resolution,
-    target::{Approval, Target},
+    target::{Approval, Target, open_trusted, protected},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::Read,
     os::fd::AsRawFd,
-    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
-    path::{Component, Path, PathBuf},
+    os::unix::fs::{MetadataExt, PermissionsExt},
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -101,51 +101,6 @@ fn valid_id(s: &str) -> bool {
         && s.len() <= 128
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'$' | b':'))
-}
-
-fn open_trusted(path: &Path, directory: bool) -> Result<File> {
-    let absolute = std::path::absolute(path).map_err(|_| "untrusted_path")?;
-    let mut parent = File::open("/").map_err(|_| "open_failed")?;
-    let mut components = absolute.components().peekable();
-    while let Some(component) = components.next() {
-        let name = match component {
-            Component::RootDir | Component::CurDir => continue,
-            Component::Normal(name) => name,
-            _ => return Err("untrusted_path"),
-        };
-        let last = components.peek().is_none();
-        let want_dir = !last || directory;
-        let at = PathBuf::from(format!("/proc/self/fd/{}", parent.as_raw_fd())).join(name);
-        let flags =
-            libc::O_NOFOLLOW | libc::O_NONBLOCK | if want_dir { libc::O_DIRECTORY } else { 0 };
-        parent = OpenOptions::new()
-            .read(true)
-            .custom_flags(flags)
-            .open(at)
-            .map_err(|_| "open_failed")?;
-        let meta = parent.metadata().map_err(|_| "read_failed")?;
-        let sticky_ancestor = !last && meta.is_dir() && meta.mode() & 0o1000 != 0;
-        if meta.uid() != 0 || meta.mode() & 0o022 != 0 && !sticky_ancestor {
-            return Err("untrusted_path");
-        }
-    }
-    Ok(parent)
-}
-
-fn protected(path: &Path, limit: usize) -> Result<Vec<u8>> {
-    let file = open_trusted(path, false)?;
-    let meta = file.metadata().map_err(|_| "read_failed")?;
-    if !meta.is_file() || meta.uid() != 0 || meta.mode() & 0o022 != 0 || meta.len() > limit as u64 {
-        return Err("untrusted_file");
-    }
-    let mut bytes = Vec::new();
-    file.take(limit as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| "read_failed")?;
-    if bytes.len() > limit {
-        return Err("file_too_large");
-    }
-    Ok(bytes)
 }
 
 #[derive(Default)]
@@ -252,7 +207,7 @@ impl Sessions {
                             json!({"action":"register","application":application_id,
                             "pid":approval.pid,"start_time_ticks":approval.start_time_ticks,
                             "boot_id":approval.boot_id,"target_uid":approval.uid,
-                            "build_id":approval.artifact.build_id,"sha256":approval.artifact.sha256}),
+                            "build_id":approval.artifact.build_id,"sha256":approval.artifact.sha256,"debug_sha256":approval.debug_digest()}),
                         )?;
                         target.revalidate()?;
                         let reply = registration(&application_id, &target);
@@ -429,7 +384,7 @@ impl State {
                 let mut context = json!({"session_id":id,"application":app.application_id,
                     "approval_ref":app.approval_ref,"pid":approval.pid,"start_time_ticks":approval.start_time_ticks,
                     "boot_id":approval.boot_id,"target_uid":approval.uid,"build_id":approval.artifact.build_id,
-                    "sha256":approval.artifact.sha256,"function":grant.field.function,"variable":grant.field.variable,
+                    "sha256":approval.artifact.sha256,"debug_sha256":approval.debug_digest(),"function":grant.field.function,"variable":grant.field.variable,
                     "location":grant.field.location,"duration_seconds":grant.duration_seconds,
                     "max_events":grant.max_events,"actor":actor,"policy":self.policy.policy_id});
                 if let Some(c) = grant.condition {
@@ -480,7 +435,12 @@ fn validate_policy(policy: &Policy) -> Result<()> {
     }
     let mut seen = std::collections::HashSet::new();
     for app in &policy.applications {
-        if !valid_id(&app.application_id)
+        if app.approval.debug_file.as_ref().is_some_and(|d| {
+            !d.path.is_absolute()
+                || d.path.as_os_str().as_encoded_bytes().contains(&0)
+                || d.sha256.len() != 64
+                || !d.sha256.bytes().all(|c| c.is_ascii_hexdigit())
+        }) || !valid_id(&app.application_id)
             || !seen.insert(&app.application_id)
             || app.adapter_version.is_some_and(|v| v != ADAPTER_VERSION)
             || app.fields.len() > 128
@@ -720,6 +680,29 @@ mod tests {
             serde_json::from_value(json!({"version":1,"policy_id":"p","applications":[app]}))
                 .map_err(|_| "invalid_policy")?;
         validate_policy(&policy).map(|()| policy)
+    }
+
+    #[test]
+    fn debug_file_requires_an_absolute_path_and_pinned_digest() {
+        let load = |file: Value| {
+            let mut approval =
+                serde_json::to_value(&policy(json!({})).unwrap().applications[0].approval).unwrap();
+            approval["debug_file"] = file;
+            policy(json!({"approval": approval})).map(|_| ())
+        };
+        let hash = "Af".repeat(32);
+        assert_eq!(load(json!({"path":"/a","sha256":hash})), Ok(()));
+        for file in [
+            Value::Null,
+            json!({"path":"/a"}),
+            json!({"sha256":hash}),
+            json!({"path":"a","sha256":hash}),
+            json!({"path":"/a","sha256":"abc"}),
+            json!({"path":"/a","sha256":"g".repeat(64)}),
+            json!({"path":"/a","sha256":hash,"url":"x"}),
+        ] {
+            assert_eq!(load(file), Err("invalid_policy"));
+        }
     }
 
     #[test]

@@ -25,7 +25,9 @@ pub const WORKER_ARG: &str = "--resolve-worker";
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Query {
-    field: Field,
+    field: Option<Field>,
+    #[serde(default)]
+    debug: Option<(usize, String)>,
     public_string: bool,
     artifact: ArtifactId,
     #[serde(default)]
@@ -45,15 +47,92 @@ pub fn resolve(
         &target.approval().artifact,
         &field.function,
     )?;
+    let approved_size = target.approval().debug_file.as_ref().and_then(|_| {
+        target
+            .approval()
+            .build_evidence
+            .as_ref()?
+            .function_sizes
+            .get(canonical)
+            .copied()
+    });
     let query = Query {
-        field: field.clone(),
+        field: Some(field.clone()),
+        debug: None,
         public_string,
         artifact: target.approval().artifact.clone(),
         build_evidence: Some(BuildEvidence {
             sha256: target.approval().artifact.sha256.clone(),
             distinct_functions: [(canonical.to_owned(), approved_pc)].into(),
+            function_sizes: approved_size
+                .map(|n| (canonical.to_owned(), n))
+                .into_iter()
+                .collect(),
         }),
     };
+    let parsed = invoke(target, query)?.ok_or("invalid_response")?;
+    // Entry parameters can become readable only at prologue_end. The resolver
+    // checks the DWARF body start against approved_pc before choosing that site.
+    if returns && parsed.pc != approved_pc {
+        return Err("invalid_pc");
+    }
+    target.revalidate()?;
+    let artifact = Artifact::target(
+        target.artifact_bytes(),
+        &target.approval().artifact,
+        target.approval().debug_file.is_some(),
+    )?;
+    if target.approval().debug_file.is_some() {
+        artifact.check_code(parsed.pc, parsed.pc.checked_add(1).ok_or("invalid_pc")?)?;
+        if let Some(n) = approved_size {
+            let end = approved_pc.checked_add(n).ok_or("invalid_pc")?;
+            artifact.check_code(approved_pc, end)?;
+            if !(approved_pc..end).contains(&parsed.pc) {
+                return Err("invalid_pc");
+            }
+        }
+    }
+    if builtin {
+        use object::{Object, ObjectSection};
+        let descriptor = artifact
+            .file
+            .section_by_name(".ald.adapter")
+            .and_then(|section| section.data().ok());
+        if descriptor != Some(include_bytes!("../trace/src/marker-schema.txt").as_slice()) {
+            return Err("version_mismatch");
+        }
+    }
+    if artifact.instruction_offset(parsed.pc)? != parsed.file_offset || parsed.file_offset == 0 {
+        return Err("invalid_pc");
+    }
+    validate(&parsed, field, public_string)?;
+    if returns
+        && parsed.return_offsets != artifact.return_offsets(approved_pc, None, approved_size)?
+    {
+        return Err("invalid_pc");
+    }
+    Ok(parsed)
+}
+
+pub(crate) fn validate_pair(target: &Target) -> Result<()> {
+    let query = Query {
+        field: None,
+        public_string: false,
+        artifact: target.approval().artifact.clone(),
+        build_evidence: None,
+        debug: None,
+    };
+    if invoke(target, query)?.is_some() {
+        return Err("invalid_response");
+    }
+    Ok(())
+}
+
+fn invoke(target: &Target, mut query: Query) -> Result<Option<Resolution>> {
+    query.debug = target
+        .approval()
+        .debug_digest()
+        .map(|digest| (target.artifact_bytes().len(), digest.to_owned()));
     let argument = serde_json::to_string(&query).map_err(|_| "invalid_request")?;
     let mut command = Command::new("/proc/self/exe");
     command
@@ -62,7 +141,7 @@ pub fn resolve(
         .env_clear()
         .env("ALD_PARSER_PARENT_PID", std::process::id().to_string())
         .current_dir("/")
-        .stdin(File::open(target.executable_path()).map_err(|_| "target_exited")?)
+        .stdin(target.parser_input()?)
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     // SAFETY: close_range and errno inspection are async-signal-safe. Preserve the
@@ -82,33 +161,10 @@ pub fn resolve(
         });
     }
     let mut child = command.spawn().map_err(|_| "resolver_unavailable")?;
-    let parsed = finish_worker(&mut child, WALL_LIMIT)?;
-    if returns && parsed.pc != approved_pc {
-        return Err("invalid_pc");
-    }
-    target.revalidate()?;
-    let artifact = Artifact::parse(target.artifact_bytes())?;
-    if builtin {
-        use object::{Object, ObjectSection};
-        let descriptor = artifact
-            .file
-            .section_by_name(".ald.adapter")
-            .and_then(|section| section.data().ok());
-        if descriptor != Some(include_bytes!("../trace/src/marker-schema.txt").as_slice()) {
-            return Err("version_mismatch");
-        }
-    }
-    if artifact.instruction_offset(parsed.pc)? != parsed.file_offset || parsed.file_offset == 0 {
-        return Err("invalid_pc");
-    }
-    validate(&parsed, field, public_string)?;
-    if returns && parsed.return_offsets != artifact.return_offsets(approved_pc, None)? {
-        return Err("invalid_pc");
-    }
-    Ok(parsed)
+    finish_worker(&mut child, WALL_LIMIT)
 }
 
-fn finish_worker(child: &mut Child, timeout: Duration) -> Result<Resolution> {
+fn finish_worker(child: &mut Child, timeout: Duration) -> Result<Option<Resolution>> {
     let result = read_reply(child, timeout);
     if result.is_err() {
         let _ = child.kill();
@@ -117,7 +173,7 @@ fn finish_worker(child: &mut Child, timeout: Duration) -> Result<Resolution> {
     result
 }
 
-fn read_reply(child: &mut Child, timeout: Duration) -> Result<Resolution> {
+fn read_reply(child: &mut Child, timeout: Duration) -> Result<Option<Resolution>> {
     let deadline = Instant::now() + timeout;
     loop {
         if let Some(status) = child.try_wait().map_err(|_| "resolver_unavailable")? {
@@ -142,7 +198,7 @@ fn read_reply(child: &mut Child, timeout: Duration) -> Result<Resolution> {
     if bytes.len() > REPLY_LIMIT {
         return Err("invalid_response");
     }
-    let result: std::result::Result<Resolution, String> =
+    let result: std::result::Result<Option<Resolution>, String> =
         serde_json::from_slice(&bytes).map_err(|_| "invalid_response")?;
     // Error strings from the child must never be copied into an external response.
     result.map_err(|s| match s.as_str() {
@@ -157,6 +213,7 @@ fn read_reply(child: &mut Child, timeout: Duration) -> Result<Resolution> {
         "path_too_deep" => "path_too_deep",
         "unavailable" => "unavailable",
         "invalid_pc" => "invalid_pc",
+        "unsupported_debug_format" => "unsupported_debug_format",
         "no_debug_info" => "no_debug_info",
         "malformed_dwarf" => "malformed_dwarf",
         "build_mismatch" => "build_mismatch",
@@ -263,7 +320,7 @@ fn validate(result: &Resolution, field: &Field, public_string: bool) -> Result<(
     }
 }
 
-/// Called before initializing Tokio. The privileged parent passes only an approved ELF
+/// Called before initializing Tokio. The privileged parent passes an approved ELF and optional sealed debug snapshot
 /// on stdin, the bounded query argument and a pipe for the worker's response.
 pub fn worker() -> ExitCode {
     match run_worker().and_then(|result| {
@@ -281,11 +338,11 @@ pub fn worker() -> ExitCode {
     }
 }
 
-fn run_worker() -> Result<Result<Resolution>> {
+fn run_worker() -> Result<Result<Option<Resolution>>> {
     // SAFETY: stdin belongs exclusively to this single-threaded worker.
     let input = unsafe { File::from_raw_fd(0) };
     let size = input.metadata().map_err(|_| "malformed_elf")?.len();
-    if size > MAX_ELF_BYTES as u64 {
+    if size > 2 * MAX_ELF_BYTES as u64 {
         return Err("resolver_limit");
     }
     let mut args = std::env::args_os().skip(2);
@@ -298,20 +355,37 @@ fn run_worker() -> Result<Result<Resolution>> {
     }
     let query: Query =
         serde_json::from_slice(arg.as_encoded_bytes()).map_err(|_| "invalid_request")?;
-    let mut bytes = Vec::with_capacity(size as usize);
-    input
-        .take(size)
-        .read_to_end(&mut bytes)
-        .map_err(|_| "malformed_elf")?;
     Ok((|| {
-        let image = Artifact::parse_approved(&bytes, &query.artifact)?;
-        image.resolve(
-            &query.field.function,
-            &query.field.variable,
-            &query.field.location,
-            query.public_string,
-            query.build_evidence.as_ref(),
-        )
+        let size = size as usize;
+        let split = query.debug.as_ref().map_or(size, |(n, _)| *n);
+        if split > size || split > MAX_ELF_BYTES || size - split > MAX_ELF_BYTES {
+            return Err("resolver_limit");
+        }
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(size)
+            .map_err(|_| "resolver_limit")?;
+        bytes.resize(size, 0);
+        (&input)
+            .read_exact(&mut bytes)
+            .map_err(|_| "malformed_elf")?;
+        let (elf, debug) = bytes.split_at(split);
+        let mut image = Artifact::target(elf, &query.artifact, query.debug.is_some())?;
+        if let Some((_, digest)) = query.debug {
+            image.pair(debug, &digest)?;
+        }
+        let Some(field) = query.field else {
+            return Ok(None);
+        };
+        image
+            .resolve(
+                &field.function,
+                &field.variable,
+                &field.location,
+                query.public_string,
+                query.build_evidence.as_ref(),
+            )
+            .map(Some)
     })())
 }
 
