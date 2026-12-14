@@ -729,14 +729,7 @@ impl<'a> Artifact<'a> {
         Ok(())
     }
 
-    /// Independently derive return offsets from the approved ELF symbol extent.
-    /// The sandbox worker also cross-checks that extent against its DWARF range.
-    pub(crate) fn return_offsets(
-        &self,
-        entry: u64,
-        dwarf_end: Option<u64>,
-        approved_size: Option<u64>,
-    ) -> Result<Vec<u64>> {
+    pub(crate) fn symbol_size(&self, entry: u64) -> Result<Option<u64>> {
         let mut extent = None;
         let mut budget = 2_000_000;
         for symbol in self.file.symbols().chain(self.file.dynamic_symbols()) {
@@ -754,8 +747,19 @@ impl<'a> Artifact<'a> {
                 }
             }
         }
-        let size = extent
-            .map(|(_, size)| size)
+        Ok(extent.map(|(_, size)| size))
+    }
+
+    /// Independently derive return offsets from the approved ELF symbol extent.
+    /// The sandbox worker also cross-checks that extent against its DWARF range.
+    pub(crate) fn return_offsets(
+        &self,
+        entry: u64,
+        dwarf_end: Option<u64>,
+        approved_size: Option<u64>,
+    ) -> Result<Vec<u64>> {
+        let size = self
+            .symbol_size(entry)?
             .or(approved_size)
             .ok_or("unsupported_return_flow")?;
         if approved_size.is_some_and(|s| s != size) {

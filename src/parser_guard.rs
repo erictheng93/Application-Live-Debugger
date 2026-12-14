@@ -47,15 +47,13 @@ pub fn resolve(
         &target.approval().artifact,
         &field.function,
     )?;
-    let approved_size = target.approval().debug_file.as_ref().and_then(|_| {
-        target
-            .approval()
-            .build_evidence
-            .as_ref()?
-            .function_sizes
-            .get(canonical)
-            .copied()
-    });
+    let evidence_size = target
+        .approval()
+        .build_evidence
+        .as_ref()
+        .and_then(|e| e.function_sizes.get(canonical))
+        .copied();
+    let approved_size = target.approval().debug_file.as_ref().and(evidence_size);
     let query = Query {
         field: Some(field.clone()),
         debug: None,
@@ -92,6 +90,12 @@ pub fn resolve(
             }
         }
     }
+    if !returns {
+        // A worker may select a post-prologue instruction, but it cannot
+        // establish the bounds of the approved function.
+        let size = artifact.symbol_size(approved_pc)?.or(evidence_size);
+        validate_site(&parsed, approved_pc, size)?;
+    }
     if builtin {
         use object::{Object, ObjectSection};
         let descriptor = artifact
@@ -112,6 +116,15 @@ pub fn resolve(
         return Err("invalid_pc");
     }
     Ok(parsed)
+}
+
+fn validate_site(reply: &Resolution, entry: u64, size: Option<u64>) -> Result<()> {
+    let size = size.ok_or("ambiguous_symbol")?;
+    let end = entry.checked_add(size).ok_or("invalid_pc")?;
+    if !(entry..end).contains(&reply.pc) {
+        return Err("invalid_pc");
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_pair(target: &Target) -> Result<()> {
@@ -528,6 +541,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn worker_site_requires_a_bounded_function() {
+        let mut reply = Resolution {
+            members: None,
+            value_type: ValueType::Signed,
+            pc: 100,
+            file_offset: 100,
+            return_offsets: Vec::new(),
+            type_name: "i64".into(),
+            byte_width: 8,
+            operand: Operand::Register(0),
+        };
+        assert_eq!(validate_site(&reply, 100, Some(8)), Ok(()));
+        reply.pc = 107;
+        assert_eq!(validate_site(&reply, 100, Some(8)), Ok(()));
+        assert_eq!(validate_site(&reply, 100, None), Err("ambiguous_symbol"));
+        assert_eq!(
+            validate_site(&reply, 100, Some(u64::MAX)),
+            Err("invalid_pc")
+        );
+        for pc in [99, 108] {
+            reply.pc = pc;
+            assert_eq!(validate_site(&reply, 100, Some(8)), Err("invalid_pc"));
+        }
+    }
+
+    #[test]
     fn stalled_worker_is_killed_and_reaped() {
         let mut child = Command::new("sleep")
             .arg("10")
@@ -619,6 +658,20 @@ mod tests {
             operand: Operand::Register(0),
         };
         validate(&result, &field, false).unwrap();
+        // Feed a well-formed but out-of-function reply through the worker pipe.
+        let mut forged = result.clone();
+        forged.pc = 42;
+        forged.file_offset = 42;
+        let mut child = Command::new("printf")
+            .arg("%s")
+            .arg(serde_json::to_string(&Ok::<_, String>(Some(forged))).unwrap())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let reply = finish_worker(&mut child, WALL_LIMIT).unwrap().unwrap();
+        validate(&reply, &field, false).unwrap();
+        assert_eq!(validate_site(&reply, 1, Some(8)), Err("invalid_pc"));
+
         result.return_offsets = vec![2];
         assert_eq!(validate(&result, &field, false), Err("invalid_pc"));
         result.return_offsets.clear();
