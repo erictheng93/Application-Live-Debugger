@@ -736,6 +736,7 @@ impl<'a> Artifact<'a> {
             spend(&mut budget)?;
             if symbol.kind() == SymbolKind::Text
                 && symbol.is_definition()
+                && symbol.size() != 0
                 && symbol.address() == entry
             {
                 let site = (

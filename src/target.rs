@@ -182,7 +182,7 @@ fn snapshot(elf: Vec<u8>, debug: &DebugFile) -> Result<Image> {
             ptr::null_mut(),
             len,
             libc::PROT_READ,
-            libc::MAP_SHARED,
+            libc::MAP_PRIVATE,
             fd,
             0,
         )
