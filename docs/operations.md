@@ -59,7 +59,13 @@ install -D -o root -g root -m 0644 fixture.debug /var/lib/ald/symbols/fixture.de
 
 註冊時 Agent 固定快照，在隔離程序核對摘要、Build-ID 與可執行區段配置。更換檔案須更新核准並重新註冊。即使目標內嵌 DWARF，指定後也只用符號檔解析，驗證失敗即拒絕。探針仍掛在部署檔。省略時只用內嵌 DWARF，不探索 debuglink、系統目錄或 debuginfod。CLI 與 MCP 沿用原操作，不能覆寫路徑或摘要。稽核的註冊、掛載與停止紀錄以 `sha256` 和 `debug_sha256` 分別記錄部署檔和符號檔摘要，不記符號檔路徑。
 
-檔案缺失回覆 `read_failed`，路徑不受信任回覆 `unauthorized`，配對或摘要不符回覆 `build_mismatch`。缺少 DWARF 回覆 `no_debug_info`，畸形資料回覆 `malformed_dwarf`。不支援 split DWARF（骨架、`.dwo`、`.dwp`）或壓縮除錯區段，均回覆 `unsupported_debug_format`。兩檔各限 256 MiB，仍共用隔離程序的記憶體與時間預算，超限回覆 `resolver_limit`。執行 `tests/separate-dwarf.sh` 可在 Linux 6.6 客體重跑驗收。
+檔案缺失回覆 `read_failed`，路徑不受信任回覆 `unauthorized`，配對或摘要不符回覆 `build_mismatch`。缺少 DWARF 回覆 `no_debug_info`，畸形資料回覆 `malformed_dwarf`。不支援 split DWARF（骨架、`.dwo`、`.dwp`）或壓縮除錯區段，均回覆 `unsupported_debug_format`。
+
+**記憶體預算**　每個已註冊的 application 都會在 Agent 中常駐一份部署檔快照。指定分離式符號檔時，Agent 也會保留符號檔快照，每個 application 的最壞情況估算由 256 MiB 增至約 768 MiB。若註冊滿 32 個 application，全部使用分離式符號檔時估計最多約 24 GiB，全部使用內嵌 DWARF 時則為 8 GiB。
+
+**解析限制**　部署檔與符號檔的單檔上限各為 256 MiB，但隔離程序的 512 MiB 位址空間還須容納程序本身與解析資料。兩檔合計超過約 400 MiB 時就可能回覆 `resolver_limit`，實際可用額度依解析需求而異。超過解析時間預算也會回覆 `resolver_limit`。
+
+執行 `tests/separate-dwarf.sh` 可在 Linux 6.6 客體重跑驗收。
 
 ### 查詢可用變數（FR-112）
 
